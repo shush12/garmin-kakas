@@ -1,0 +1,262 @@
+# Kakas
+
+Read-only access to kakas.org for Claude and for Garmin watches. User-facing docs are in Hebrew:
+[README.md](README.md), [server/README.md](server/README.md), [garmin/README.md](garmin/README.md).
+
+- `server/`: a Cloudflare Worker (TypeScript). It is an MCP connector for Claude (OAuth, `/mcp`) and
+  the watch's backend (`/watch/*`). It reads kakas.org's Supabase as the signed-in user; it never writes.
+- `garmin/`: a Connect IQ widget (Monkey C) for the Forerunner 70, 165, 170, 245 Music, 265, 265S,
+  645 Music, 745, 945 and 965,
+  the Venu 2, 2S and Sq 2, and the vívoactive 5 and 6 (and their Music editions). It has a glance
+  (the event now or next, and what is open), a home screen of three tiles (today, open items, messages),
+  and a scrolling screen for each tile.
+
+Live server: `https://kakas-mcp.doronm.workers.dev` (also `ServerUrl` in
+`garmin/resources/settings/properties.xml`; keep it there).
+
+## Rules
+
+- Never commit a developer key (`*.der`), `garmin/bin/`, or `*.prg`. The key lives outside the repo,
+  e.g. `%USERPROFILE%\.garmin\developer_key.der`.
+- Deploying `server/` changes the live service for every user: only deploy when the owner asks.
+  Run `npm run check` first.
+- A watch pairing code (from kakas.org) is as good as a login. Never ask anyone to paste one into a
+  chat. Don't complete pairing in the simulator unless asked.
+- Regenerate fonts only with `garmin/tools/make_font.py` (see Fonts below).
+
+## Server
+
+```sh
+cd server
+npm install
+npm run check        # tsc
+npx wrangler dev     # local
+npx wrangler deploy  # needs `npx wrangler login`, Node >= 22.19
+npx wrangler tail --format pretty   # live logs
+```
+
+The local end-to-end tests run against a mock Supabase: see "בדיקה מקומית" in `server/README.md`
+(`test/mock-supabase.mjs`, `test/wrangler.test.jsonc`, `test/e2e.mjs`, `test/watch-e2e.mjs`,
+`test/many-users.mjs`). `many-users.mjs` signs in and pairs 60 users at once and checks each one
+gets only their own data, also while every account refreshes; in the mock, a refresh token
+starting `rt-u7-` belongs to user 7 ("User 7"). The
+mock's refresh tokens are single use, like the real ones, and `POST /__config?expires_in=60` makes
+every request refresh first. Pages also need a real browser check: the scripted tests send no
+`Origin` header.
+
+- `src/index.ts`: OAuth provider, the sign-in and consent routes, `/mcp`, and the routing to the
+  watch endpoints.
+- `src/account.ts`: the `Account` Durable Object, one per user (named by Supabase user id). It
+  holds the user's single kakas.org session, which Claude and all their watches share. Supabase
+  refresh tokens are single use, so only this object refreshes, one refresh at a time. Also the
+  `__Host-kk` cookie that remembers a signed-in browser (KV `web:<sha256>`).
+- `src/pages.ts`: the Hebrew pages, including the `kk` bookmarklet and the `/help` page
+  (iPhone Safari, Android Chrome, desktop).
+- `src/tools.ts`: the MCP tools. Their queries copy the site's own (`x-acting-company` header and the
+  company/course filters).
+- `src/watch.ts`: pairing (`/watch/pair/start`, `/watch/pair/poll`, `/w`), `/watch/unpair`, and
+  `/watch/summary` (`?lite=1` for the 15-minute background fetch: today only, no lists). A watch
+  token maps to a user id; the session comes from that user's `Account`.
+- `src/supabase.ts`: a small Supabase Auth and REST client.
+
+### Sign-in
+
+kakas.org allows only Google sign-in on its own domain, and we can't add our redirect URL to its
+Supabase project. So a user brings their session over with the `kk` bookmarklet, run on kakas.org:
+it takes the Supabase session from `localStorage`, removes it there (a session must have one
+holder), and goes to `/link#t=<refresh token>`. The fragment never reaches the network as part
+of the URL; `/link`'s script posts it. The server refreshes it into its own session, stores it in
+the user's `Account`, sets the browser cookie, and redirects to the `__Host-kk-next` path: the
+Claude `/authorize` request or the watch's `/w?pair=…`. A remembered browser skips all of this.
+
+- POST forms check `Origin`. Pages use `Referrer-Policy: same-origin`: with `no-referrer`,
+  browsers post forms with `Origin: null`.
+- Grants and watches from before accounts carried their own session; they move it to the
+  `Account` on next use (`adopt(..., ifEmpty)`). Keep that path until old connections are gone.
+- `GOOGLE_SIGN_IN = "on"` adds a direct Google button, which only works once the site lists our
+  `/callback` URL.
+
+Summary keys the watch reads (keep them short, since watch memory is small):
+- `day`: `YYYY-MM-DD`.
+- `upd`: `HH:MM`, Israel time.
+- `ev` / `ev2`: today's and tomorrow's events, `[start, end, title, location, category]`.
+  `ev2` and the location are in the full summary only.
+- `inq`: the unread inquiries count.
+- `lt` / `ltl`: logistics tasks, a count and a list.
+- `pl` / `pll`: polls, a count and a list.
+- `fm` / `fml`: forms, a count and a list.
+- `msg`: messages, `[title, body]`.
+- `dt` / `dtl` / `dti`: task deadlines (`task_deadline`) not marked done, from a week ago on: a
+  count, a list `[DD.MM, title]`, and the tasks' ids in the same order.
+- `mb` / `mbl`: feedback forms (`mashov`) I have not finished, a count and a list (full summary
+  only). "Finished" is the site's own `my_mashov_progress` function. Never fetch `mashov.items`:
+  it is large and nested, and the watch could not parse it (error -400).
+
+The deadlines and feedback are newer than the rest: if their queries fail, they are left out of the
+summary instead of failing it.
+
+Text is cleaned for the watch in `oneLine()`/`plain()`: HTML stripped, entities decoded, and links
+shown as "(קישור)".
+
+PostgREST checks column names before RLS. If a `select` names a column that a table doesn't have,
+the whole summary fails (it returned 502 once: `team` exists only on `team_schedule`).
+
+## Watch app
+
+### Tools (Windows)
+
+- Java 17+, e.g. Eclipse Temurin JRE.
+- The Connect IQ SDK Manager (sign in with a Garmin account). Through it, install SDK 9.3.1 or newer
+  and every device in `manifest.xml`.
+- VS Code with the Monkey C extension is optional.
+- A developer key, once and outside the repo:
+
+```sh
+openssl genrsa -out key.pem 4096
+openssl pkcs8 -topk8 -inform PEM -outform DER -in key.pem -out %USERPROFILE%\.garmin\developer_key.der -nocrypt
+```
+
+### Build, run, install
+
+```sh
+cd garmin
+monkeyc -f monkey.jungle -d fr965 -o bin/kakas.prg -y <key.der> -w
+monkeyc -f monkey.jungle -d venu2 -o bin/kakas-venu2.prg -y <key.der> -w
+monkeyc -f monkey.jungle -d vivoactive5 -o bin/kakas-vivoactive5.prg -y <key.der> -w
+# and the same for each other id in manifest.xml
+```
+
+- Builds must pass the default type check with no warnings. The one exception: the Forerunner
+  645 Music has no glances, so its build notes that the `(:glance)` annotations and the glance
+  font's scope are ignored. `build-installer.ps1` lets exactly those through.
+- Simulator: start `<sdk>/bin/simulator.exe`, then run `monkeydo bin/kakas.prg fr965`. Use the same
+  `.prg` path and device id for the other watches.
+- In the simulator, Ctrl+M shows memory use. The glance limit is 64 KB, and it currently uses about
+  11 KB.
+- `System.println` from the app did not show in monkeydo's output, but the background service's does
+  (redirect monkeydo's stdout to a file). Otherwise, draw on the screen.
+- Install on a watch: connect it by USB and copy the `.prg` to `Internal Storage\GARMIN\Apps`. The
+  watch shows up over MTP, not as a drive letter. It installs once unplugged.
+- Installer for people without the SDK: `garmin/tools/build-installer.ps1` builds every watch into
+  `garmin/dist/kakas-installer-<version>.zip` (git ignores `dist/`): `install.cmd` + `install.ps1`,
+  `signin.cmd`, `server.txt` (`ServerUrl` from properties.xml), `kakas-<device>.prg` for each
+  watch, and `README.txt` (Hebrew, from `tools/README-installer.txt`).
+  `install.ps1` waits for the watch over MTP (or a `GARMIN\Apps` drive), picks the `.prg` by the name
+  Windows shows ("Forerunner 965", "Venu 2", "vívoactive 5"; the accent is dropped before matching), and copies it as `kakas.prg`. A new device needs its
+  entry in `$Models` there and a build in `build-installer.ps1`. Keep both scripts ASCII-only:
+  Windows PowerShell 5.1 misreads other characters in a file without a byte-order mark.
+- The installer signs the watch in too, before it waits for the watch. It does the watch's part of
+  pairing (`/watch/pair/start`, opens the `/w?pair=` link in the PC's browser, polls
+  `/watch/pair/poll`), then writes the token into the app's settings file,
+  `GARMIN\Apps\SETTINGS\KAKAS.SET` (named after `kakas.prg`), as the hidden property `PairToken`.
+  `Store.token()` falls back to it, and `Store.takeInstalled()` moves it to Storage and clears it
+  when the app opens (the background may not write settings). `Settings-Bytes` in `install.ps1`
+  writes the `.SET` format; it matches the simulator's own file byte for byte. `-NoSignIn` skips
+  it, `-SignInOnly` (`signin.cmd`) writes only the settings file, `-NoBrowser` prints the link.
+  Unverified on a real watch: that it reads a `.SET` copied over USB. The simulator does
+  (`%TEMP%\com.garmin.connectiq\GARMIN\APPS\SETTINGS`); it needs "Use Device HTTPS Requirements"
+  off to reach a local `http` server.
+
+### Two builds: server (default) and direct
+
+- **Server** (`monkey.jungle`, the default, for everyone): data from the Kakas server, paired with a
+  code. `mode/server/Mode.mc` sets `Mode.DIRECT = false`, and `mode/server/Direct.mc` is an empty
+  stand-in, so the direct build's code is not in the build everyone installs.
+- **Direct** (`-f "monkey.jungle;direct.jungle"`): the watch reads Supabase itself, with a login
+  compiled in, and no server. For developers and testing. `node tools/direct.mjs --config <json
+  with supabase_url, anon_key> --token-file <refresh token>` writes `mode/direct/Mode.mc`, which
+  holds a login: it is gitignored, never commit it. The refresh token must be a session of its
+  own (Supabase refresh tokens are single use). `mode/direct-src/Direct.mc` builds the same
+  summary as `watch.ts` with the same queries and rules (sharedScope, array schedules, the
+  personal-schedule rule, repeats dropped, `x-acting-company`), so the screens do not know which
+  build they are in. Keep the two in step.
+- `Direct.mc` is the one place a Supabase refresh happens outside the server's `Account`
+  object. A lock in Storage (`rtLock`) keeps the background and the app from refreshing at the
+  same time; a refused token is marked dead (`rtDead`) and never sent again, until a new build
+  brings a new seed; a refresh with no answer is sent once more right away, inside Supabase's
+  reuse window.
+- `tools/direct.mjs --test-access <access token> --test-uid <id>`: a simulator test build with a
+  short-lived access token and no refresh token, so no real login is used up. Its background
+  fetch is the full one, so `System.println` in `Direct.finish()` shows every count in
+  monkeydo's output (the background's prints do show there).
+
+### Code map (`garmin/source`)
+
+- `KakasApp.mc`: the app, glance and background entry points. The background fetches a lite summary
+  every 15 minutes.
+- `Store.mc` (glance and background scope): storage, the token, the summary, time helpers, and the
+  glance's texts (`nextLine`, `countsLine`, `counts`, `isOver`, `old`).
+- `Glance.mc`: two right-aligned lines. The right edge comes from the round screen's geometry and
+  the glance's position on it, per device (in `right()`, taken from each device's `simulator.json`).
+  A new device needs its numbers added there.
+- `MainView.mc`: pairing (it sends the `/w?pair=` link to the phone with
+  `Communications.openWebPage`; a tap or START sends it again), network calls (summary, pairing,
+  unpairing), the home tiles, the `Ui` module (colours, fonts, drawn icons, badges), and
+  `HebMenu` (the refresh and disconnect menu).
+- `SectionView.mc`: one section as cards in a scrolling column (events with time chips, open items
+  with count chips, messages that a tap opens in full).
+- `Rtl.mc`: Hebrew line wrapping (read the next section first).
+
+### Hebrew and right-to-left text
+
+- The firmware runs the Unicode bidi algorithm, but always in a left-to-right paragraph. So
+  `Rtl.mc` wraps lines in logical order and surrounds each Hebrew line with RLM (U+200F,
+  zero-width).
+- In a line that mixes in English (`לdrive`, `Google Drive`), `Rtl.line()` splits the line into
+  Hebrew and English runs and emits them in reverse order.
+- A no-break space (U+00A0) keeps two words on one line (`"עד" + nbsp + time`). `unglue()` draws it
+  as a normal space, because the fonts have no glyph for it.
+- The system font has no Hebrew. Never put Hebrew in `Menu2`, `Confirmation`, or other built-in UI.
+  Use `HebMenu` (a `CustomMenu` drawn with our fonts) or draw it yourself.
+
+### Fonts
+
+The fonts are Heebo bitmap fonts (`resources/fonts/heb_{g,s,l,xl}`), made with
+`tools/make_font.py`. The TTF is `Heebo[wght].ttf` from github.com/google/fonts (ofl/heebo), and it
+is not in the repo. The glance font `heb_g` (28 px) is built with `full`, so English shows too. The
+font must stay glance-scoped (`scope="glance"` in `fonts.xml`).
+
+### Pitfalls found so far
+
+- **Taps vs START:** a `BehaviorDelegate` sends a tap to `onSelect` before `onTap`. The delegates
+  return `false` from `onSelect`, so taps reach `onTap` and START reaches `onKey(KEY_ENTER)`.
+- **Watchdog:** the Venu 2 is slower, and building a screen can trip the watchdog ("Code Executed
+  Too Long"). Keep per-character work small, and use `Rtl.split(..., max)` to stop once enough
+  lines are wrapped.
+- **Screen sizes:** lay things out for 454 px and scale by `screen / 454` (416 px: the Venu 2
+  and FR 265; 390 px: the vívoactive 5 and 6, FR 70, 165, 170; 360 px: the Venu 2S and FR 265S).
+  The Venu Sq 2 is a 320x360 rectangle: check `screenShape` wherever the round edge is kept
+  clear (the home tiles, the section's card width, the glance's right edge).
+- **The older Forerunners** (245 Music, 645 Music, 745, 945, 945 LTE: 240 px, Connect IQ 3.2
+  and 3.3, hence `minApiLevel` 3.2.0):
+  - Fonts: half-size ones in `resources-small/` (`monkey.jungle` adds it for them). Section
+    sizes scale with the text font's height (`px()` in `SectionView`); anything new laid out in
+    pixels should too.
+  - Colours: 64 (each channel 00, 55, AA or FF), so dark greys turn black. The card colours are
+    in `Palette.mc` in two versions, picked by `excludeAnnotations` in `monkey.jungle`.
+  - The 645 Music has no glances: it is an old-style widget, which opens on the home screen.
+  - Memory: the glance and the background have 32 KB and 64 KB. Neither loads the full summary:
+    the background saves its lite one as `lite`, both saves write the glance's small copy `gl`,
+    and `Store.summary()` merges `lite` into `sum` for the app.
+  - No touchscreen: START opens a cut message (`SectionView.press()`).
+  - The 245 and 55 have only 64 KB for the whole app: the code and fonts alone take 54 KB, so
+    they are not supported yet. The Forerunner 45 runs no apps.
+  Fonts don't scale: size anything that holds text from the text (`Ui.badge` grows to fit).
+  Keep text inside the round edge; the usable width at a given height is
+  `2 * sqrt(r^2 - dy^2)`.
+- **Launcher icons:** the 965 wants 65x65 (`resources/`), the Venu 2 70x70
+  (`resources-venu2/`), the vívoactive 5 56x56 (`resources-vivoactive5/`). The others share
+  `resources-icon<size>/` (40, 54, 60, 61), each listed in `monkey.jungle`. The size is `launcherIcon` in the
+  device's `compiler.json`.
+- **Glance memory:** glance code and resources need `(:glance)` or `scope="glance"`.
+
+### Adding a device
+
+1. Add it to `manifest.xml`, and its icon: a `resources-icon<size>/` line in `monkey.jungle`
+   (make the folder if no device has that size yet).
+2. Add its glance position in `Glance.right()`. Two devices with the same screen size are told
+   apart by the glance's width (the vívoactive 5 and 6; the FR 165 and the FR 70/170).
+3. Build with no warnings, then check the glance, home screen, sections and pairing in the
+   simulator.
+4. Add it to the installer: its name pattern and file in `$Models` in `tools/install.ps1`, and its
+   id in the build loop of `tools/build-installer.ps1`.

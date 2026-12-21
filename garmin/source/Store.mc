@@ -1,0 +1,267 @@
+// What the watch keeps: the server URL (a build-time property), the pairing token and the
+// last summary, plus the little clock helpers the glance and the page share.
+import Toybox.Application;
+import Toybox.Background;
+import Toybox.Lang;
+import Toybox.System;
+import Toybox.Time;
+import Toybox.Time.Gregorian;
+
+(:background, :glance)
+module Store {
+    const REFRESH_SECONDS = 900;
+
+    function server() as String {
+        var url = Application.Properties.getValue("ServerUrl");
+        if (!(url instanceof String)) { return ""; }
+        // A watch that had the app before keeps the saved value, not the new default in
+        // properties.xml. The old address no longer exists.
+        if (url.find("phototakeoutfix") != null) { return "https://kakas-mcp.doronm.workers.dev"; }
+        return url;
+    }
+
+    function configured() as Boolean {
+        if (Mode.DIRECT) {
+            return Mode.URL.length() > 8;
+        }
+        var s = server();
+        return s.length() > 8 && s.find("REPLACE-ME") == null;
+    }
+
+    // Has a way to get data: the direct build always (its login is built in), else a pairing.
+    function linked() as Boolean {
+        return Mode.DIRECT || token() != null;
+    }
+
+    function token() as String? {
+        var t = Application.Storage.getValue("token");
+        if (t instanceof String) { return t; }
+        // One from the cable installer that the app has not opened to take yet (the glance and
+        // the background run before it does).
+        var p = Application.Properties.getValue("PairToken");
+        return p instanceof String && p.length() > 0 ? p : null;
+    }
+
+    // The cable installer signs a watch in by writing a token into the app's settings file.
+    // Opening the app moves it to Storage, replacing any older pairing, and clears the
+    // setting so the token is not left where the USB cable can read it. Not from the
+    // background: it may not write settings.
+    function takeInstalled() as Void {
+        var p = Application.Properties.getValue("PairToken");
+        if (p instanceof String && p.length() > 0) {
+            Application.Storage.setValue("token", p);
+            forget(); // it may be another account's
+            Application.Properties.setValue("PairToken", "");
+        }
+    }
+
+    function setToken(t as String?) as Void {
+        if (t == null) {
+            Application.Storage.deleteValue("token");
+            forget();
+        } else {
+            Application.Storage.setValue("token", t);
+        }
+    }
+
+    // The summary is kept in three parts, because the glance and the background have only
+    // 32 KB on the older watches (Forerunner 245 Music, 745, 945) and a full summary does not
+    // fit there: "sum" is the app's last full summary, "lite" the background's since then
+    // (today only, no lists), and "gl" the little the glance shows.
+    function forget() as Void {
+        Application.Storage.deleteValue("sum");
+        Application.Storage.deleteValue("lite");
+        Application.Storage.deleteValue("gl");
+    }
+
+    // The app's view: the full summary, updated by the background's lite one of the same day.
+    // A lite one from a later day replaces it, as a full one would.
+    function summary() as Dictionary? {
+        var s = Application.Storage.getValue("sum");
+        var l = Application.Storage.getValue("lite");
+        if (!(l instanceof Dictionary)) {
+            return s instanceof Dictionary ? s : null;
+        }
+        if (!(s instanceof Dictionary) || !sameDay(s, l)) {
+            return l;
+        }
+        var keys = l.keys();
+        for (var i = 0; i < keys.size(); i++) {
+            s.put(keys[i], l.get(keys[i]));
+        }
+        return s;
+    }
+
+    // What the glance reads: its own small copy. A watch that updated the app has none until
+    // the next fetch: until then it shows the full summary if there is memory for it, or
+    // "waiting for data".
+    function glance() as Dictionary? {
+        var g = Application.Storage.getValue("gl");
+        if (g instanceof Dictionary) {
+            return g;
+        }
+        return System.getSystemStats().freeMemory > 48000 ? summary() : null;
+    }
+
+    // A summary from the server. Neither save loads the full one: the background could not.
+    function save(d as Dictionary, lite as Boolean) as Void {
+        var prev = Application.Storage.getValue("gl");
+        Application.Storage.setValue("gl", glanceOf(d, prev instanceof Dictionary ? prev : null));
+        if (lite) {
+            Application.Storage.setValue("lite", d);
+        } else {
+            Application.Storage.setValue("sum", d);
+            Application.Storage.deleteValue("lite");
+        }
+    }
+
+    // The glance's keys, and today's events as [start, end, title]. A lite summary lacks some
+    // counts (feedback, "mb"): those stay as the last full one had them that day.
+    function glanceOf(d as Dictionary, prev as Dictionary?) as Dictionary {
+        var g = {} as Dictionary<String, Object>;
+        var keys = ["day", "upd", "inq", "lt", "dt", "mb", "pl", "fm"];
+        var same = prev != null && sameDay(prev, d);
+        for (var i = 0; i < keys.size(); i++) {
+            var v = d.get(keys[i]);
+            if (v == null && same) {
+                v = (prev as Dictionary).get(keys[i]);
+            }
+            if (v != null) {
+                g.put(keys[i], v as Object);
+            }
+        }
+        var ev = list(d, "ev");
+        var out = [];
+        for (var i = 0; i < ev.size(); i++) {
+            var e = ev[i] as Array;
+            out.add([e[0], e[1], e[2]]);
+        }
+        g.put("ev", out);
+        return g;
+    }
+
+    function sameDay(a as Dictionary, b as Dictionary) as Boolean {
+        var day = a.get("day");
+        return day != null && day.equals(b.get("day"));
+    }
+
+    function schedule() as Void {
+        if (linked()) {
+            Background.registerForTemporalEvent(new Time.Duration(REFRESH_SECONDS));
+        }
+    }
+
+    function today() as String {
+        var i = Gregorian.info(Time.now(), Time.FORMAT_SHORT);
+        return Lang.format("$1$-$2$-$3$", [i.year, (i.month as Number).format("%02d"), i.day.format("%02d")]);
+    }
+
+    function nowMinutes() as Number {
+        var c = System.getClockTime();
+        return c.hour * 60 + c.min;
+    }
+
+    // "08:30" to 510; anything else to -1.
+    function minutes(s) as Number {
+        if (!(s instanceof String) || s.length() < 5) {
+            return -1;
+        }
+        var h = s.substring(0, 2).toNumber();
+        var m = s.substring(3, 5).toNumber();
+        return (h == null || m == null) ? -1 : h * 60 + m;
+    }
+
+    function num(d, key as String) as Number {
+        var v = d == null ? null : d.get(key);
+        return v instanceof Number ? v : 0;
+    }
+
+    function list(d, key as String) as Array {
+        var v = d == null ? null : d.get(key);
+        return v instanceof Array ? v : [];
+    }
+
+    // Today's summary, but more than an hour old (the phone has not been reachable).
+    function old(sum) as Boolean {
+        if (sum == null || !today().equals(sum.get("day"))) {
+            return false;
+        }
+        var upd = minutes(sum.get("upd"));
+        return upd >= 0 && nowMinutes() - upd > 60;
+    }
+
+    // The glance's two lines: the event now or next, and what is open.
+    function nextLine(sum) as String {
+        if (!linked()) {
+            return "פתחו כדי לחבר את הקקסיה";
+        }
+        if (sum == null) {
+            return "ממתין לנתונים…";
+        }
+        if (!today().equals(sum.get("day"))) {
+            return "ממתין לעדכון של היום…";
+        }
+        var now = nowMinutes();
+        var ev = list(sum, "ev");
+        for (var i = 0; i < ev.size(); i++) {
+            var e = ev[i] as Array;
+            var start = minutes(e[0]);
+            var end = minutes(e[1]);
+            if (start >= 0 && start <= now && now < end) {
+                return "עכשיו: " + e[2];
+            }
+            if (start > now) {
+                return e[0] + " " + e[2];
+            }
+        }
+        return "אין עוד אירועים";
+    }
+
+    function countsLine(sum) as String {
+        if (sum == null || !linked()) {
+            return "";
+        }
+        if (old(sum)) {
+            return "לא עודכן מאז " + sum.get("upd");
+        }
+        return counts(sum);
+    }
+
+    // An event is over at its end, or an hour after its start if it has no end.
+    function isOver(e as Array, now as Number) as Boolean {
+        var start = minutes(e[0]);
+        var end = minutes(e[1]);
+        return (end >= 0 && end <= now) || (end < 0 && start >= 0 && start + 60 <= now);
+    }
+
+    // How much is open: "פניות 1 · סקרים 3", or "אין משהו פתוח".
+    function counts(sum) as String {
+        var parts = [] as Array<String>;
+        if (num(sum, "inq") > 0) {
+            parts.add("פניות " + num(sum, "inq"));
+        }
+        if (num(sum, "lt") > 0) {
+            parts.add("משימות " + num(sum, "lt"));
+        }
+        if (num(sum, "dt") > 0) {
+            parts.add("הגשות " + num(sum, "dt"));
+        }
+        if (num(sum, "mb") > 0) {
+            parts.add("משובים " + num(sum, "mb"));
+        }
+        if (num(sum, "pl") > 0) {
+            parts.add("סקרים " + num(sum, "pl"));
+        }
+        if (num(sum, "fm") > 0) {
+            parts.add("טפסים " + num(sum, "fm"));
+        }
+        if (parts.size() == 0) {
+            return "אין משהו פתוח";
+        }
+        var s = parts[0];
+        for (var i = 1; i < parts.size(); i++) {
+            s += " · " + parts[i];
+        }
+        return s;
+    }
+}

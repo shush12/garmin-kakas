@@ -1,0 +1,99 @@
+// Kakas for Garmin: a glance with the event now or next and what is open, and a home screen
+// of three tiles (today, open items, messages), each opening its own scrolling screen.
+// The data comes from the Kakas server (the Cloudflare Worker), which reads kakas.org as
+// the user; the watch only keeps its own pairing token and the last summary.
+import Toybox.Application;
+import Toybox.Background;
+import Toybox.Communications;
+import Toybox.Lang;
+import Toybox.PersistedContent;
+import Toybox.System;
+import Toybox.Time;
+import Toybox.WatchUi;
+
+(:background, :glance)
+class KakasApp extends Application.AppBase {
+    function initialize() {
+        AppBase.initialize();
+    }
+
+    function onStart(state as Dictionary?) as Void {
+    }
+
+    function onStop(state as Dictionary?) as Void {
+    }
+
+    (:typecheck([disableBackgroundCheck, disableGlanceCheck]))
+    function getInitialView() as [Views] or [Views, InputDelegates] {
+        Store.takeInstalled();
+        Store.schedule();
+        var view = new MainView();
+        return [view, new MainDelegate(view)];
+    }
+
+    (:typecheck(disableBackgroundCheck))
+    function getGlanceView() as [GlanceView] or [GlanceView, GlanceViewDelegate] or Null {
+        Store.schedule();
+        return [new KakasGlance()];
+    }
+
+    (:typecheck(disableGlanceCheck))
+    function getServiceDelegate() as [ServiceDelegate] {
+        return [new KakasService()];
+    }
+
+    // The background already saved what it fetched; just redraw.
+    (:typecheck([disableBackgroundCheck, disableGlanceCheck]))
+    function onBackgroundData(data as PersistableType) as Void {
+        WatchUi.requestUpdate();
+    }
+}
+
+// Every 15 minutes, even when the app is closed: fetch a small summary and save it, so the
+// glance is fresh the moment it is shown.
+(:background)
+class KakasService extends System.ServiceDelegate {
+    function initialize() {
+        ServiceDelegate.initialize();
+    }
+
+    private var _direct = null;
+
+    function onTemporalEvent() as Void {
+        if (Mode.DIRECT) {
+            // The direct build reads kakas.org itself (Direct.mc), today only.
+            // Simulator test builds fetch everything here, so the full fetch shows in the log.
+            _direct = new Direct(Mode.TEST_ACCESS.length() == 0, method(:onDirect));
+            (_direct as Direct).start();
+            return;
+        }
+        var t = Store.token();
+        if (t == null || !Store.configured()) {
+            Background.exit(null);
+            return;
+        }
+        Communications.makeWebRequest(
+            Store.server() + "/watch/summary",
+            { "lite" => "1" },
+            {
+                :method => Communications.HTTP_REQUEST_METHOD_GET,
+                :headers => { "Authorization" => "Bearer " + t },
+                :responseType => Communications.HTTP_RESPONSE_CONTENT_TYPE_JSON
+            },
+            method(:onSummary)
+        );
+    }
+
+    function onDirect(err as String?) as Void {
+        Background.exit(err == null ? 200 : 0);
+    }
+
+    function onSummary(code as Number, data as Dictionary or String or ByteArray or PersistedContent.Iterator or Null) as Void {
+        if (code == 200 && data instanceof Dictionary) {
+            Store.save(data, true);
+        } else if (code == 401) {
+            Store.setToken(null); // unpaired on the server, or the site session ended
+        }
+        Background.exit(code);
+    }
+}
