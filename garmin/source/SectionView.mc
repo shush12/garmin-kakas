@@ -7,7 +7,7 @@ import Toybox.System;
 import Toybox.Timer;
 import Toybox.WatchUi;
 
-class SectionView extends WatchUi.View {
+class SectionView extends ScrollView {
     // Sizes below are for the text font of the big watches (HebS, 45 px high) and scale with
     // the one in use (the 240 px watches have a smaller one): see px().
     private const COUNT_W = 58;  // the chip column at the right of a card, for a count
@@ -28,19 +28,10 @@ class SectionView extends WatchUi.View {
     private var _hits = [];      // [first row, end row, message index] for taps
     private var _open = {};      // messages opened in full, by index
     private var _ver = -1;
-    private var _height = 0;
     private var _tops as Array<Number> = [] as Array<Number>;    // each row's top in the column, and the end
-    private var _offset = 0;
-    private var _goal = 0;       // where a scroll is on its way to
-    private var _glide = null;   // the timer that takes it there
-    private var _dragY = 0;      // the finger's last place, when it was there, and its speed
-    private var _dragAt = 0;
-    private var _speed = 0.0;    // pixels a millisecond
-    private var _top = 56;       // drawn only inside this band, which the round screen
-    private var _bottom = 398;   // shows whole at the column's width
 
     function initialize(sec as Number, event as Array?) {
-        View.initialize();
+        ScrollView.initialize();
         _sec = sec;
         _event = event;
         var sw = Ui.width;
@@ -61,84 +52,10 @@ class SectionView extends WatchUi.View {
     // A page up or down, from a button or a swipe. A swipe that already moved the column with
     // the finger (drag) glided on when it was let go: that is all of it.
     function scroll(dir as Number) as Void {
-        if (_dragAt > 0 && System.getTimer() - _dragAt < 600) {
+        if (dragged()) {
             return;
         }
-        glideTo((_glide != null ? _goal : _offset) + dir * (_bottom - _top) * 2 / 3);
-    }
-
-    private function glideTo(to as Number) as Void {
-        var max = _height - (_bottom - _top);
-        _goal = to > max ? max : to;
-        if (_goal < 0) {
-            _goal = 0;
-        }
-        if (!Palette.SMOOTH) {      // the older watches redraw too slowly for it
-            _offset = _goal;
-            WatchUi.requestUpdate();
-        } else if (_glide == null && _goal != _offset) {
-            _glide = new Timer.Timer();
-            (_glide as Timer.Timer).start(method(:step), 50, true);
-            step();
-        }
-    }
-
-    // Public for the timer: most of the way first, then slower.
-    function step() as Void {
-        var d = _goal - _offset;
-        if (d.abs() < 4) {
-            _offset = _goal;
-            still();
-        } else {
-            _offset += d * 2 / 5 + (d > 0 ? 1 : -1);
-        }
-        WatchUi.requestUpdate();
-    }
-
-    private function still() as Void {
-        if (_glide != null) {
-            (_glide as Timer.Timer).stop();
-            _glide = null;
-        }
-    }
-
-    function onHide() as Void {
-        still();
-    }
-
-    // The column follows the finger, and glides on when it is let go.
-    function drag(start as Boolean, stop as Boolean, y as Number) as Void {
-        var now = System.getTimer();
-        if (start) {
-            still();
-            _speed = 0.0;
-        } else {
-            var d = _dragY - y;
-            var ms = now - _dragAt;
-            if (d != 0) {
-                _speed = d.toFloat() / (ms > 10 ? ms : 10);
-                _offset += d;
-                clamp();
-                WatchUi.requestUpdate();
-            } else if (ms > 80) {
-                _speed = 0.0;       // it rested before it was let go
-            }
-            if (stop && _speed.abs() > 0.15) {
-                glideTo(_offset + (_speed * 260).toNumber());
-            }
-        }
-        _dragY = y;
-        _dragAt = now;
-    }
-
-    private function clamp() as Void {
-        var max = _height - (_bottom - _top);
-        if (_offset > max) {
-            _offset = max;
-        }
-        if (_offset < 0) {
-            _offset = 0;
-        }
+        glideTo(aim() + dir * (_bottom - _top) * 2 / 3);
     }
 
     // A tap on a cut message opens it in full (and closes it again).
@@ -265,28 +182,6 @@ class SectionView extends WatchUi.View {
         }
         dc.clearClip();
         drawScrollbar(dc, _bottom - _top);
-    }
-
-    // Where the page is, as an arc along the right edge of the round screen.
-    private function drawScrollbar(dc as Dc, band as Number) as Void {
-        if (_height <= band) {
-            return;
-        }
-        var cx = dc.getWidth() / 2;
-        var cy = dc.getHeight() / 2;
-        var r = cx - 7;
-        var span = 50;                                   // degrees, centred on 3 o'clock
-        var thumb = span * band / _height;
-        if (thumb < 8) {
-            thumb = 8;
-        }
-        var top = span / 2 - (span - thumb) * _offset / (_height - band);
-        dc.setPenWidth(5);
-        dc.setColor(0x555555, Graphics.COLOR_TRANSPARENT);
-        dc.drawArc(cx, cy, r, Graphics.ARC_COUNTER_CLOCKWISE, 360 - span / 2, span / 2);
-        dc.setColor(Ui.ACCENT, Graphics.COLOR_TRANSPARENT);
-        dc.drawArc(cx, cy, r, Graphics.ARC_COUNTER_CLOCKWISE, (top - thumb + 360) % 360, (top + 360) % 360);
-        dc.setPenWidth(1);
     }
 
     // ---------- the rows ----------
@@ -524,5 +419,137 @@ class SectionDelegate extends WatchUi.BehaviorDelegate {
     function onMenu() as Boolean {
         HebMenu.settings(_main, _depth);
         return true;
+    }
+}
+
+// A page longer than the screen, which follows the finger and glides. SectionView and the company's roll
+// call (Company.mc) draw it.
+class ScrollView extends WatchUi.View {
+    protected var _height as Number = 0;
+    protected var _offset as Number = 0;
+    protected var _top as Number = 56;      // drawn only inside this band (for a section, what the round screen
+    protected var _bottom as Number = 398;  // shows whole at the column's width)
+    protected var _from as Number = 0;      // where the finger, or a button, began to move it
+    private var _goal as Number = 0;        // where a scroll is on its way to
+    private var _glide = null;              // the timer that takes it there
+    private var _dragY = 0;                 // the finger's last place, when it was there, and its speed
+    private var _dragAt = 0;
+    private var _speed = 0.0;               // pixels a millisecond
+
+    function initialize() {
+        View.initialize();
+    }
+
+    // The finger just moved the page: the swipe that comes after is nothing more.
+    protected function dragged() as Boolean {
+        return _dragAt > 0 && System.getTimer() - _dragAt < 600;
+    }
+
+    // Where a scroll that would end at `to` ends.
+    protected function rest(to as Number) as Number {
+        return to;
+    }
+
+    protected function aim() as Number {
+        return _glide != null ? _goal : _offset;
+    }
+
+    protected function glideTo(to as Number) as Void {
+        var max = _height - (_bottom - _top);
+        _goal = to > max ? max : to;
+        if (_goal < 0) {
+            _goal = 0;
+        }
+        _goal = rest(_goal);
+        if (!Palette.SMOOTH) {      // the older watches redraw too slowly for it
+            _offset = _goal;
+            WatchUi.requestUpdate();
+        } else if (_glide == null && _goal != _offset) {
+            _glide = new Timer.Timer();
+            (_glide as Timer.Timer).start(method(:step), 50, true);
+            step();
+        }
+    }
+
+    // Public for the timer: most of the way first, then slower.
+    function step() as Void {
+        var d = _goal - _offset;
+        if (d.abs() < 4) {
+            _offset = _goal;
+            still();
+        } else {
+            _offset += d * 2 / 5 + (d > 0 ? 1 : -1);
+        }
+        WatchUi.requestUpdate();
+    }
+
+    protected function still() as Void {
+        if (_glide != null) {
+            (_glide as Timer.Timer).stop();
+            _glide = null;
+        }
+    }
+
+    function onHide() as Void {
+        _offset = aim();        // where it was going, so that it does not come back half way
+        still();
+    }
+
+    // The column follows the finger, and glides on when it is let go.
+    function drag(start as Boolean, stop as Boolean, y as Number) as Void {
+        var now = System.getTimer();
+        if (start) {
+            still();
+            _speed = 0.0;
+            _from = _offset;
+        } else {
+            var d = _dragY - y;
+            var ms = now - _dragAt;
+            if (d != 0) {
+                _speed = d.toFloat() / (ms > 10 ? ms : 10);
+                _offset += d;
+                clamp();
+                WatchUi.requestUpdate();
+            } else if (ms > 80) {
+                _speed = 0.0;       // it rested before it was let go
+            }
+            if (stop) {
+                glideTo(_offset + (_speed.abs() > 0.15 ? (_speed * 260).toNumber() : 0));
+            }
+        }
+        _dragY = y;
+        _dragAt = now;
+    }
+
+    protected function clamp() as Void {
+        var max = _height - (_bottom - _top);
+        if (_offset > max) {
+            _offset = max;
+        }
+        if (_offset < 0) {
+            _offset = 0;
+        }
+    }
+
+    // Where the page is, as an arc along the right edge of the round screen.
+    protected function drawScrollbar(dc as Dc, band as Number) as Void {
+        if (_height <= band) {
+            return;
+        }
+        var cx = dc.getWidth() / 2;
+        var cy = dc.getHeight() / 2;
+        var r = cx - 7;
+        var span = 50;                                   // degrees, centred on 3 o'clock
+        var thumb = span * band / _height;
+        if (thumb < 8) {
+            thumb = 8;
+        }
+        var top = span / 2 - (span - thumb) * _offset / (_height - band);
+        dc.setPenWidth(5);
+        dc.setColor(0x555555, Graphics.COLOR_TRANSPARENT);
+        dc.drawArc(cx, cy, r, Graphics.ARC_COUNTER_CLOCKWISE, 360 - span / 2, span / 2);
+        dc.setColor(Ui.ACCENT, Graphics.COLOR_TRANSPARENT);
+        dc.drawArc(cx, cy, r, Graphics.ARC_COUNTER_CLOCKWISE, (top - thumb + 360) % 360, (top + 360) % 360);
+        dc.setPenWidth(1);
     }
 }

@@ -26,7 +26,7 @@ module Company {
 
     var teams = null as Array<Array>?;
     var at = 0;             // when all of it last came
-    var menu = null as CompanyMenu?;
+    var menu = null as CompanyView?;
     var page = null as TeamMenu?;
     var busy = false;
     var quiet = false;      // what is still asked for is not worth showing as a refresh
@@ -105,7 +105,7 @@ module Company {
         _next = 0;
         _fails = 0;
         if (menu != null) {
-            (menu as CompanyMenu).fill();
+            (menu as CompanyView).fill();
         }
     }
 
@@ -120,7 +120,11 @@ module Company {
 
     // Every few seconds while the app is open, from MainView, and by RollMenus.show().
     function tick() as Void {
-        if (menu == null || !Store.linked()) {
+        if (menu == null) {
+            return;
+        }
+        (menu as CompanyView).look();
+        if (!Store.linked()) {
             return;
         }
         var t = Roll.now();
@@ -140,7 +144,7 @@ module Company {
         busy = true;
         _call = new CompanyCall(teams != null && (teams as Array).size() > 0 && Store.today().equals(_day));
         (_call as CompanyCall).start();
-        WatchUi.requestUpdate();
+        (menu as CompanyView).look();
     }
 
     // The teams, by the site's order. What is known of each stays until its people come.
@@ -348,7 +352,7 @@ module Company {
 
     function changed() as Void {
         if (menu != null) {
-            (menu as CompanyMenu).fill();
+            (menu as CompanyView).fill();
         }
         if (page != null) {
             (page as TeamMenu).fill();
@@ -557,141 +561,394 @@ class CompanyCall extends DirectBase {
 
 // ---------- the screens ----------
 
-// The teams. A tap opens who is missing in one.
-class CompanyMenu extends WatchUi.CustomMenu {
-    private var _shown as Array = [];
+// The whole company: the teams, and under them, as a page of its own, how many are missing with no reason
+// and who, by team. It is one page, but a scroll never rests between the two (rest()). A tap on a team, there
+// or here, opens who is missing in it.
+class CompanyView extends ScrollView {
+    // Sizes are for 454 px, but for what holds text: that goes by the font.
+    private var _old = true;            // the rows are to be made again
+    private var _note = "";             // how fresh it is, under the title
+    private var _noteY = 0;
+    private var _second as Number = 0;  // where the second part begins, or 0
+    private var _texts as Array<Array> = [] as Array<Array>;    // [middle, text, font, colour, at the right (else centred)]
+    private var _card = null as Array<Number>?; // [top, bottom]
+    private var _parts as Array<Array> = [] as Array<Array>;    // [top, bottom, team] in the card, for taps
+    private var _rows as Array<Array> = [] as Array<Array>;     // the teams: [middle, team, lines, their colour, mark, its colour]
+    private var _tall as Number = 88;           // a team's row
+    private var _focus = -1;            // the row picked with the buttons
 
     function initialize() {
-        CustomMenu.initialize(Graphics.getFontHeight(Ui.fs) * 88 / 45, Graphics.COLOR_BLACK, {
-            :title => new CompanyTitle(),
-            :titleItemHeight => Ui.height * 130 / 454
-        });
-        add();
+        ScrollView.initialize();
+        _note = Company.note();
     }
 
-    // Teams with nobody in them are left out, once that is known.
-    private function rows() as Array {
-        var out = [] as Array;
-        for (var i = 0; Company.teams != null && i < (Company.teams as Array).size(); i++) {
-            var t = (Company.teams as Array<Array>)[i];
-            if (t[Company.ALL] != 0) {
-                out.add(t[Company.ID]);
+    // Something new came.
+    function fill() as Void {
+        _old = true;
+        _note = Company.note();
+        WatchUi.requestUpdate();
+    }
+
+    // Every few seconds. (Not when drawing: it asks the system about the phone, which is slow.)
+    function look() as Void {
+        var note = Company.note();
+        if (!note.equals(_note)) {
+            _note = note;
+            WatchUi.requestUpdate();
+        }
+    }
+
+    private function text(y as Number, s as String, font, color as Number, side as Boolean) as Number {
+        var h = font == Ui.fl ? Graphics.getFontHeight(Ui.fl) * 52 / 59 : RollDraw.step();
+        _texts.add([y + h / 2, s, font, color, side]);
+        return y + h;
+    }
+
+    private function px(n as Number) as Number {
+        return n * Ui.height / 454;
+    }
+
+    // The names with " · " between them, in lines of whole names.
+    private function join(dc as Dc, names as Array<String>, w as Number) as Array<String> {
+        var out = [] as Array<String>;
+        var cur = "";
+        for (var i = 0; i < names.size(); i++) {
+            var both = cur.length() > 0 ? cur + " · " + names[i] : names[i];
+            if (dc.getTextWidthInPixels(both, Ui.fs) <= w) {
+                cur = both;
+                continue;
             }
+            if (cur.length() > 0) {
+                out.add(Rtl.line(cur));
+            }
+            cur = names[i];
+            if (dc.getTextWidthInPixels(cur, Ui.fs) > w) {
+                out.addAll(Rtl.wrap(dc, cur, Ui.fs, w));
+                cur = "";
+            }
+        }
+        if (cur.length() > 0) {
+            out.add(Rtl.line(cur));
         }
         return out;
     }
 
-    private function add() as Void {
-        _shown = rows();
-        for (var i = 0; i < _shown.size(); i++) {
-            addItem(new TeamItem(_shown[i]));
+    private function build(dc as Dc) as Void {
+        _old = false;
+        _texts = [] as Array<Array>;
+        _parts = [] as Array<Array>;
+        _rows = [] as Array<Array>;
+        _card = null;
+        // Teams with nobody in them are left out, once that is known.
+        var teams = [] as Array<Array>;
+        var idle = [] as Array<String>;
+        var bare = [] as Array<Array>;      // [team, names]
+        var n = 0;
+        for (var i = 0; Company.teams != null && i < (Company.teams as Array).size(); i++) {
+            var t = (Company.teams as Array<Array>)[i];
+            var all = t[Company.ALL] as Number;
+            if (all == 0) {
+                continue;
+            }
+            teams.add(t);
+            if (all > 0 && Company.idle(t)) {
+                idle.add(t[Company.NAME] as String);    // everyone is missing there: that says nothing
+            } else if (Company.unexplained(t)) {
+                var names = [] as Array<String>;
+                var list = t[Company.LIST] as Array<Array>;
+                for (var k = 0; k < list.size() && (list[k][1] as String).length() == 0; k++) {
+                    names.add(list[k][0] as String);
+                }
+                n += names.size();
+                bare.add([t, names]);
+            }
         }
-        if (_shown.size() == 0) {
-            addItem(new CompanyEmpty());
-        }
-    }
-
-    function fill() as Void {
-        var now = rows();
-        var same = now.size() == _shown.size();
-        for (var i = 0; same && i < now.size(); i++) {
-            same = (now[i] as Object).equals(_shown[i]);
-        }
-        if (same) {
-            return;             // the rows draw what is new themselves
-        }
-        for (var i = (_shown.size() > 0 ? _shown.size() : 1) - 1; i >= 0; i--) {
-            deleteItem(i);
-        }
-        add();
-    }
-}
-
-class CompanyTitle extends WatchUi.Drawable {
-    function initialize() {
-        Drawable.initialize({});
-    }
-
-    function draw(dc as Dc) as Void {
-        var n = Company.sum();
-        RollDraw.title(dc, n[1] > 0 ? n[0] + "/" + n[1] : "ממ\"יה", n[1] == 0 ? Ui.ACCENT : (n[0] == n[1] ? Ui.NOW : Graphics.COLOR_WHITE),
-            Company.note(), Company._fails > 0 && !Company.busy ? Ui.WARN : Graphics.COLOR_LT_GRAY);
-    }
-}
-
-class CompanyEmpty extends WatchUi.CustomMenuItem {
-    function initialize() {
-        CustomMenuItem.initialize(:none, {});
-    }
-
-    function draw(dc as Dc) as Void {
-        var s = Company.user() == null ? "אין לך הרשאה" : (Company.at > 0 && !Company.busy ? "אין אנשים ברשימות" : (Store.online() ? "טוען את הפלוגה…" : "צריך טלפון בפעם הראשונה"));
-        dc.setColor(Graphics.COLOR_WHITE, Graphics.COLOR_TRANSPARENT);
-        dc.drawText(dc.getWidth() / 2, dc.getHeight() / 2, Ui.fs, Rtl.fit(dc, s, Ui.fs, dc.getWidth() * 5 / 6), Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
-    }
-}
-
-// "צוות 3 · 18/20", and under it the team's commander, as on the site. The circle: how many are
-// missing, red if any of them has no reason, else orange; green with a tick when nobody is; empty when the
-// team was not counted yet.
-class TeamItem extends WatchUi.CustomMenuItem {
-    private var _team;
-    private var _of = null;         // what the lines below were made from
-    private var _top = "";
-    private var _line = "";
-
-    function initialize(id) {
-        CustomMenuItem.initialize(id, {});
-        _team = id;
-    }
-
-    function draw(dc as Dc) as Void {
-        var t = Company.team(_team);
-        if (t == null) {
+        var known = teams.size() > 0 && Company.sum()[1] > 0;
+        var none = known && idle.size() == teams.size();
+        var first = text(Ui.rect ? px(10) : px(36), Rtl.line("הצוותים"), Ui.fl, Ui.ACCENT, false);
+        _noteY = first + RollDraw.step() / 2;
+        var y = first + RollDraw.step() + px(12);
+        _second = 0;
+        if (teams.size() == 0) {
+            var why = Company.user() == null ? "אין לך הרשאה" : (Company.at > 0 && !Company.busy ? "אין אנשים ברשימות" : (Store.online() ? "טוען את הפלוגה…" : "צריך טלפון בפעם הראשונה"));
+            _height = text(y + px(50), Rtl.fit(dc, why, Ui.fs, Ui.width * 5 / 6), Ui.fs, Graphics.COLOR_WHITE, false);
             return;
         }
+        _tall = Graphics.getFontHeight(Ui.fs) * 88 / 45;
+        for (var i = 0; i < teams.size(); i++) {
+            team(dc, teams[i], y + _tall / 2);
+            y += _tall;
+        }
+        if (_focus >= teams.size()) {
+            _focus = teams.size() - 1;
+        }
+        _height = y + px(Ui.rect ? 16 : 70);
+        if (!known) {
+            return;
+        }
+
+        // The second part, off the screen while the first is on it.
+        _second = _height > Ui.height ? _height : Ui.height;
+        y = _second + px(Ui.rect ? 10 : 36);
+        var color = none ? Ui.WARN : (n == 0 ? Ui.NOW : Ui.MISSING);
+        y = text(y, Rtl.line(none ? "עוד לא ספרו" : (n == 0 ? "אין חסרים" : n.toString())), Ui.fl, color, false);
+        if (!none) {
+            y = text(y - px(4), Rtl.line(n == 0 ? "בלי סיבה" : (n == 1 ? "חסר בלי סיבה" : "חסרים בלי סיבה")), Ui.fs, color, false);
+        }
+        y += px(12);
+        var w = right() - left() - 2 * px(24);
+        if (bare.size() > 0) {
+            var top = y;
+            y += px(12);
+            for (var i = 0; i < bare.size(); i++) {
+                var t = bare[i][0] as Array;
+                var from = y;
+                // While a team is counted, who was not marked yet is missing too.
+                var busy = t[Company.STARTED] != 0 && t[Company.ENDED] == 0;
+                y = text(y, Rtl.fit(dc, t[Company.NAME] + (busy ? " · עוד סופרים" : ""), Ui.fs, w), Ui.fs, Ui.ACCENT, true);
+                var lines = join(dc, bare[i][1] as Array<String>, w);
+                for (var k = 0; k < lines.size(); k++) {
+                    y = text(y, lines[k], Ui.fs, Graphics.COLOR_WHITE, true);
+                }
+                y += px(12);
+                _parts.add([from, y, t[Company.ID]]);
+            }
+            _card = [top, y];
+            y += px(14);
+        }
+        if (idle.size() > 0 && !none) {
+            y = text(y, Rtl.line("עוד לא ספרו"), Ui.fs, Ui.WARN, false);
+            var lines = join(dc, idle, w);
+            for (var i = 0; i < lines.size(); i++) {
+                y = text(y, lines[i], Ui.fs, Graphics.COLOR_WHITE, false);
+            }
+            y += px(14);
+        }
+        _height = y + px(Ui.rect ? 16 : 70);
+        if (_height < _second + Ui.height) {
+            _height = _second + Ui.height;
+        }
+    }
+
+    // "צוות 3 · 18/20", and under it the team's commander, as on the site. The circle: how many are missing,
+    // red if any of them has no reason, else orange; green with a tick when nobody is; empty when the team
+    // was not counted yet.
+    private function team(dc as Dc, t as Array, mid as Number) as Void {
         var w = RollDraw.room(dc);
         var all = t[Company.ALL] as Number;
         var n = all - (t[Company.HERE] as Number);
-        var idle = Company.idle(t);
         var lead = t[Company.LEAD] as String;
-        var under = lead.length() > 0 ? lead : (all < 0 ? "טוען…" : Company.state(t));
         var top = t[Company.NAME] + (all < 0 ? "" : " · " + t[Company.HERE] + "/" + all);
-        if (!(top + under).equals(_of)) {
-            _of = top + under;
-            _top = Rtl.fit(dc, top, Ui.fs, w);
-            _line = lead.length() > 0 ? Company.short(dc, lead, w) : Rtl.fit(dc, under, Ui.fs, w);
+        var mark = all < 0 || Company.idle(t) ? RollDraw.EMPTY : (n == 0 ? RollDraw.TICK : n);
+        _rows.add([mid, t[Company.ID],
+            [Rtl.fit(dc, top, Ui.fs, w), lead.length() > 0 ? Company.short(dc, lead, w) : Rtl.fit(dc, all < 0 ? "טוען…" : Company.state(t), Ui.fs, w)],
+            lead.length() > 0 ? Ui.ACCENT : Graphics.COLOR_LT_GRAY, mark,
+            mark == RollDraw.EMPTY ? Graphics.COLOR_LT_GRAY : (n == 0 ? Ui.NOW : (Company.unexplained(t) ? Ui.MISSING : Ui.WARN))]);
+    }
+
+    // The card's sides.
+    private function left() as Number {
+        return Ui.width * (Ui.rect ? 5 : 11) / 100;
+    }
+
+    private function right() as Number {
+        return Ui.width - left();
+    }
+
+    function onUpdate(dc as Dc) as Void {
+        _top = 0;
+        _bottom = dc.getHeight();
+        dc.setColor(Graphics.COLOR_WHITE, Graphics.COLOR_BLACK);
+        dc.clear();
+        Ui.smooth(dc);
+        if (_old) {
+            build(dc);
         }
-        var mark = all < 0 || idle ? RollDraw.EMPTY : (n == 0 ? RollDraw.TICK : n);
-        RollDraw.row(dc, [_top, _line], 1, lead.length() > 0 ? Ui.ACCENT : Graphics.COLOR_LT_GRAY,
-            mark, mark == RollDraw.EMPTY ? Graphics.COLOR_LT_GRAY : (n == 0 ? Ui.NOW : (Company.unexplained(t) ? Ui.MISSING : Ui.WARN)));
+        clamp();
+        var mid = Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER;
+        var side = Graphics.TEXT_JUSTIFY_RIGHT | Graphics.TEXT_JUSTIFY_VCENTER;
+        var step = RollDraw.step();
+        var card = _card as Array<Number>?;
+        if (card != null && card[1] > _offset) {
+            // Only what is on the screen of a long one, and its corners.
+            var a = card[0] - _offset;
+            var b = card[1] - _offset;
+            a = a < -px(40) ? -px(40) : a;
+            b = b > _bottom + px(40) ? _bottom + px(40) : b;
+            if (b > a) {
+                dc.setColor(Palette.CARD_BAD, Graphics.COLOR_TRANSPARENT);
+                dc.fillRoundedRectangle(left(), a, right() - left(), b - a, px(26));
+            }
+        }
+        if (_noteY + step > _offset) {
+            dc.setColor(Company._fails > 0 && !Company.busy ? Ui.WARN : Graphics.COLOR_LT_GRAY, Graphics.COLOR_TRANSPARENT);
+            dc.drawText(Ui.width / 2, _noteY - _offset, Ui.fs, Rtl.line(_note), mid);
+        }
+        for (var i = 0; i < _texts.size(); i++) {
+            var t = _texts[i];
+            var y = (t[0] as Number) - _offset;
+            if (y > -step && y < _bottom + step) {
+                dc.setColor(t[3] as Number, Graphics.COLOR_TRANSPARENT);
+                dc.drawText(t[4] ? right() - px(24) : Ui.width / 2, y, t[2], t[1] as String, t[4] ? side : mid);
+            }
+        }
+        for (var i = 0; i < _rows.size(); i++) {
+            var t = _rows[i];
+            var y = (t[0] as Number) - _offset;
+            if (y > -_tall / 2 && y < _bottom + _tall / 2) {
+                if (i == _focus) {
+                    dc.setColor(Palette.CARD_FOCUS, Graphics.COLOR_TRANSPARENT);
+                    dc.fillRoundedRectangle(left(), y - _tall / 2, right() - left(), _tall, px(18));
+                }
+                RollDraw.row(dc, y, t[2] as Array<String>, 1, t[3] as Number, t[4] as Number, t[5] as Number);
+            }
+        }
+        drawScrollbar(dc, _bottom);
+    }
+
+    // ---------- input ----------
+
+    // The buttons go from team to team, and then down the second part. (A swipe comes here as well.)
+    function move(dir as Number) as Void {
+        if (dragged()) {
+            return;
+        }
+        _from = aim();
+        var next = _focus + dir;
+        if (_second > 0 && _from >= _second) {
+            // In the second part: a page, and up from its top to the last team.
+            if (dir > 0 || _from > _second) {
+                glideTo(_from + dir * _bottom * 55 / 100);
+                return;
+            }
+            next = _rows.size() - 1;
+        }
+        if (next >= _rows.size()) {
+            if (_second == 0) {
+                return;
+            }
+            _focus = -1;
+            glideTo(_second);
+        } else {
+            _focus = next < 0 ? -1 : next;
+            glideTo(next < 0 ? 0 : (_rows[next][0] as Number) - _bottom / 2);
+        }
+        WatchUi.requestUpdate();
+    }
+
+    // Either part, and not some of both. A scroll goes from one to the other once it is well past the end,
+    // and then to the edge of it, however quick it was.
+    protected function rest(to as Number) as Number {
+        var end = _second - Ui.height;
+        if (_second == 0) {
+            return to;
+        }
+        var some = Ui.height * 12 / 100;
+        if (_from < _second - Ui.height / 2) {
+            return to <= end ? to : (to - end > some && _from >= end - Ui.height ? _second : end);
+        }
+        return to >= _second ? to : (_second - to > some ? end : _second);
+    }
+
+    function drag(start as Boolean, stop as Boolean, y as Number) as Void {
+        _focus = -1;
+        ScrollView.drag(start, stop, y);
+    }
+
+    // The team at a tap, or null.
+    function at(y as Number) {
+        y += _offset;
+        for (var i = 0; i < _rows.size(); i++) {
+            if ((y - (_rows[i][0] as Number)).abs() <= _tall / 2) {
+                return _rows[i][1];
+            }
+        }
+        for (var i = 0; i < _parts.size(); i++) {
+            if (y >= (_parts[i][0] as Number) && y < (_parts[i][1] as Number)) {
+                return _parts[i][2];
+            }
+        }
+        return null;
+    }
+
+    function focused() {
+        return _focus >= 0 && _focus < _rows.size() ? _rows[_focus][1] : null;
     }
 }
 
-class CompanyDelegate extends WatchUi.Menu2InputDelegate {
-    function initialize() {
-        Menu2InputDelegate.initialize();
+class CompanyDelegate extends WatchUi.BehaviorDelegate {
+    private var _view as CompanyView;
+
+    function initialize(view as CompanyView) {
+        BehaviorDelegate.initialize();
+        _view = view;
     }
 
-    function onSelect(item as WatchUi.MenuItem) as Void {
-        if (Roll.early() || !(item instanceof TeamItem)) {
-            return;
-        }
-        var t = Company.team(item.getId());
-        if (t != null && t[Company.ALL] as Number > 0) {
+    private function open(id) as Void {
+        var t = id != null ? Company.team(id) : null;
+        if (!Roll.early() && t != null && t[Company.ALL] as Number > 0) {
             Roll.turned();
-            Company.page = new TeamMenu(item.getId());
+            Company.page = new TeamMenu(id);
             WatchUi.pushView(Company.page as TeamMenu, new TeamDelegate(), WatchUi.SLIDE_LEFT);
         }
     }
 
-    function onBack() as Void {
+    private function close() as Boolean {
         if (Swipe.echo()) {
-            return;             // the swipe that opened it, which is BACK as well
+            return true;        // the swipe that opened it, which is BACK as well
         }
+        Swipe.acted();
         Company.menu = null;
         Company.drop();
         WatchUi.popView(WatchUi.SLIDE_RIGHT);
+        return true;
+    }
+
+    function onNextPage() as Boolean {
+        _view.move(1);
+        return true;
+    }
+
+    function onPreviousPage() as Boolean {
+        _view.move(-1);
+        return true;
+    }
+
+    // Connect IQ 3.3 and up; the older watches have no touchscreen anyway.
+    (:fullcolor)
+    function onDrag(evt as WatchUi.DragEvent) as Boolean {
+        var t = evt.getType();
+        if (Swipe.way(evt, false) > 0) {
+            return close();
+        }
+        _view.drag(t == WatchUi.DRAG_TYPE_START, t == WatchUi.DRAG_TYPE_STOP, evt.getCoordinates()[1]);
+        return true;
+    }
+
+    function onSwipe(evt as WatchUi.SwipeEvent) as Boolean {
+        return Swipe.echo() || (evt.getDirection() == WatchUi.SWIPE_RIGHT && close());
+    }
+
+    function onBack() as Boolean {
+        return close();
+    }
+
+    // Not handled here, so that a tap comes to onTap and START to onKey.
+    function onSelect() as Boolean {
+        return false;
+    }
+
+    function onTap(evt as WatchUi.ClickEvent) as Boolean {
+        open(_view.at(evt.getCoordinates()[1]));
+        return true;
+    }
+
+    function onKey(evt as WatchUi.KeyEvent) as Boolean {
+        if (evt.getKey() == WatchUi.KEY_ENTER) {
+            open(_view.focused());
+            return true;
+        }
+        return false;
     }
 }
 
@@ -816,7 +1073,7 @@ class PersonItem extends WatchUi.CustomMenuItem {
             _names = RollDraw.name(dc, _name, _why, _most).size();
             _lines = RollDraw.lines(dc, _name, _why, _most);
         }
-        RollDraw.row(dc, _lines as Array<String>, _names, Ui.WARN, RollDraw.CROSS, bare ? Ui.MISSING : Ui.WARN);
+        RollDraw.row(dc, dc.getHeight() / 2, _lines as Array<String>, _names, Ui.WARN, RollDraw.CROSS, bare ? Ui.MISSING : Ui.WARN);
     }
 }
 
@@ -830,6 +1087,7 @@ class TeamDelegate extends WatchUi.Menu2InputDelegate {
 
     function onBack() as Void {
         Company.page = null;
+        Swipe.acted();          // the rest of the swipe is not for the screen under it
         Roll.turned();
         WatchUi.popView(WatchUi.SLIDE_RIGHT);
     }

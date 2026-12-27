@@ -724,7 +724,7 @@ class RollItem extends WatchUi.CustomMenuItem {
             _names = RollDraw.name(dc, _of as String, why, _most).size();
             _lines = RollDraw.lines(dc, _of as String, why, _most);
         }
-        RollDraw.row(dc, _lines, _names, Ui.WARN, on ? RollDraw.TICK : RollDraw.EMPTY, on ? Ui.NOW : (why.length() > 0 ? Ui.WARN : Ui.MISSING));
+        RollDraw.row(dc, dc.getHeight() / 2, _lines, _names, Ui.WARN, on ? RollDraw.TICK : RollDraw.EMPTY, on ? Ui.NOW : (why.length() > 0 ? Ui.WARN : Ui.MISSING));
     }
 }
 
@@ -754,33 +754,32 @@ module RollDraw {
         return right(dc) - (left > 8 ? left : 8);
     }
 
-    // The lines, of which the first `white` are the name, and the circle at their side.
-    function row(dc as Dc, lines as Array<String>, white as Number, under as Number, mark as Number, color as Number) as Void {
+    // The lines, of which the first `white` are the name, and the circle at their side; `mid` is the row's middle.
+    function row(dc as Dc, mid as Number, lines as Array<String>, white as Number, under as Number, mark as Number, color as Number) as Void {
         Ui.smooth(dc);
-        var h = dc.getHeight();
         var r = radius();
         var x = dc.getWidth() - edge() - r;
         dc.setPenWidth(r / 5 + 1);
         dc.setColor(color, Graphics.COLOR_TRANSPARENT);
         if (mark == TICK) {
-            dc.fillCircle(x, h / 2, r);
+            dc.fillCircle(x, mid, r);
             dc.setColor(Graphics.COLOR_BLACK, Graphics.COLOR_TRANSPARENT);
-            dc.drawLine(x - r * 5 / 10, h / 2, x - r / 8, h / 2 + r * 4 / 10);
-            dc.drawLine(x - r / 8, h / 2 + r * 4 / 10, x + r * 5 / 10, h / 2 - r * 4 / 10);
+            dc.drawLine(x - r * 5 / 10, mid, x - r / 8, mid + r * 4 / 10);
+            dc.drawLine(x - r / 8, mid + r * 4 / 10, x + r * 5 / 10, mid - r * 4 / 10);
         } else if (mark == CROSS) {
             var d = r * 4 / 10;
-            dc.fillCircle(x, h / 2, r);
+            dc.fillCircle(x, mid, r);
             dc.setColor(Graphics.COLOR_BLACK, Graphics.COLOR_TRANSPARENT);
-            dc.drawLine(x - d, h / 2 - d, x + d, h / 2 + d);
-            dc.drawLine(x - d, h / 2 + d, x + d, h / 2 - d);
+            dc.drawLine(x - d, mid - d, x + d, mid + d);
+            dc.drawLine(x - d, mid + d, x + d, mid - d);
         } else if (mark > 0) {
-            Ui.badge(dc, x, h / 2, r, mark, color);
+            Ui.badge(dc, x, mid, r, mark, color);
         } else {
-            dc.drawCircle(x, h / 2, r - 1);
+            dc.drawCircle(x, mid, r - 1);
         }
         dc.setPenWidth(1);
         var just = Graphics.TEXT_JUSTIFY_RIGHT | Graphics.TEXT_JUSTIFY_VCENTER;
-        var y = (h - (lines.size() - 1) * step()) / 2;
+        var y = mid - (lines.size() - 1) * step() / 2;
         for (var i = 0; i < lines.size(); i++) {
             dc.setColor(i < white ? Graphics.COLOR_WHITE : under, Graphics.COLOR_TRANSPARENT);
             dc.drawText(right(dc), y + i * step(), Ui.fs, lines[i], just);
@@ -833,7 +832,7 @@ module RollMenus {
     function show(slide as WatchUi.SlideType, instead as Boolean) as Void {
         var all = Company.on();
         var view = all ? company() : open();
-        var delegate = all ? new CompanyDelegate() : new RollDelegate(false);
+        var delegate = all ? new CompanyDelegate(view as CompanyView) : new RollDelegate(false);
         Roll.turned();
         if (instead) {
             WatchUi.switchToView(view, delegate, slide);
@@ -842,12 +841,12 @@ module RollMenus {
         }
     }
 
-    function company() as CompanyMenu {
+    function company() as CompanyView {
         Company.load();
         Company.page = null;
-        Company.menu = new CompanyMenu();
+        Company.menu = new CompanyView();
         Roll.soon(500);     // not while it slides in
-        return Company.menu as CompanyMenu;
+        return Company.menu as CompanyView;
     }
 
     function open() as RollMenu {

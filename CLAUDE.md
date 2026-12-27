@@ -95,7 +95,9 @@ general. Never fetch `mashov.items`: it is large and nested, and the watch could
   here must call `turned()`.
 - `Company.mc`: the whole company's roll call, read only, as the site's own summary: each team, its commander, how
   many are here, who is missing and why. A team is red only if someone is missing with no reason given, and orange
-  if everyone missing has one (`unexplained()`). A team's page lists only who is missing, in the same order. No text
+  if everyone missing has one (`unexplained()`). `CompanyView` is one page in two parts: the teams, and under them how
+  many are missing with no reason and who, by team. A scroll rests in one part or the other, never between them
+  (`rest()`). A team not counted yet is only named there, as all of its people would be missing. A team's page lists only who is missing, in the same order. No text
   there ends in an ellipsis: rows are as tall as the longest needs (`RollDraw.most()`), the title has the commanders'
   full names, and the list of teams shortens them to first names. `Company.on()` picks between it and the team's list: by the role (`samap`,
   `samsap`, or no team of one's own), unless changed in the settings (`sRoll`, which holds the role it was
@@ -160,7 +162,8 @@ general. Never fetch `mashov.items`: it is large and nested, and the watch could
   twice then. Making one takes longer than a draw, so `MainView.prepare()` does it only from the
   timer, while the home screen rests. Whatever a screen shows must be in its `key()`.
 - `SectionView.mc`: cards in a scrolling column (one event in full, open items with count chips,
-  messages that a tap opens in full). It follows the finger (`drag()`) and glides (`step()`).
+  messages that a tap opens in full). `ScrollView`, its base and `CompanyView`'s, follows the finger (`drag()`) and
+  glides (`step()`).
 - `Rtl.mc`: Hebrew line wrapping (read the next section first).
 
 ## Hebrew and right-to-left text
