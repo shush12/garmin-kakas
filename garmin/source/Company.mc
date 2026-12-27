@@ -22,6 +22,7 @@ module Company {
     const OPEN = 60;        // seconds between fetches while it is on the screen
     const STUCK = 60;
     const MOST = 60;        // people kept by name in a team
+    const LINE = 22;        // letters in a line of the team's page title
 
     var teams = null as Array<Array>?;
     var at = 0;             // when all of it last came
@@ -83,7 +84,7 @@ module Company {
         _loaded = true;
         var s = Application.Storage.getValue("rco");
         var u = user();
-        if (s instanceof Dictionary && u != null && s.get("l") != null && (s.get("of") as Object).equals(u.get("co"))) {
+        if (s instanceof Dictionary && u != null && s.get("v") == 2 && (s.get("of") as Object).equals(u.get("co"))) {
             teams = s.get("c") as Array<Array>;
             at = s.get("t") as Number;
             _day = s.get("d") as String;
@@ -175,7 +176,6 @@ module Company {
         var here = 0;
         var bare = [] as Array<Array>;
         var why = [] as Array<Array>;
-        var ok = [] as Array<Array>;
         var all = 0;
         for (var i = 0; i < rows.size(); i++) {
             var r = rows[i];
@@ -185,12 +185,15 @@ module Company {
             all++;
             var on = r.get("is_present") == true;
             var w = on ? "" : text(r.get("absence_reason"));
-            here += on ? 1 : 0;
-            (on ? ok : (w.length() > 0 ? why : bare)).add([text(r.get("full_name")), w, on ? 1 : 0]);
+            if (on) {
+                here++;
+            } else {
+                (w.length() > 0 ? why : bare).add([text(r.get("full_name")), w]);
+            }
         }
         t[HERE] = here;
         t[ALL] = all;
-        t[LIST] = (bare.addAll(why) as Array).addAll(ok).slice(0, MOST);
+        t[LIST] = (bare.addAll(why) as Array).slice(0, MOST);
     }
 
     function counts(rows as Array<Dictionary>) as Void {
@@ -210,7 +213,7 @@ module Company {
     // Is anyone missing with no reason given? They are first in the list.
     function unexplained(t as Array) as Boolean {
         var l = t[LIST] as Array<Array>;
-        return l.size() > 0 && l[0][2] == 0 && (l[0][1] as String).length() == 0;
+        return l.size() > 0 && (l[0][1] as String).length() == 0;
     }
 
     // Is it time to ask for the commanders' names? If that failed, not again right away.
@@ -249,9 +252,73 @@ module Company {
         return none;
     }
 
+    // The commanders of a team, one by one: LEAD has them as the site shows them, "a · b".
+    function names(lead as String) as Array<String> {
+        var out = [] as Array<String>;
+        while (lead.length() > 0) {
+            var i = lead.find(" · ") as Number?;
+            out.add(i == null ? lead : lead.substring(0, i) as String);
+            lead = i == null ? "" : lead.substring(i + 3, lead.length()) as String;
+        }
+        return out;
+    }
+
+    // The commanders for one line of the teams' list: in full, else by first name, else the first of them
+    // and how many more. Their full names are on the team's page.
+    function short(dc as Dc, lead as String, w as Number) as String {
+        if (dc.getTextWidthInPixels(lead, Ui.fs) <= w) {
+            return Rtl.line(lead);
+        }
+        var all = names(lead);
+        var first = "";
+        for (var i = 0; i < all.size(); i++) {
+            var k = all[i].find(" ") as Number?;
+            all[i] = k == null ? all[i] : all[i].substring(0, k) as String;
+            first += (i > 0 ? " · " : "") + all[i];
+        }
+        if (dc.getTextWidthInPixels(first, Ui.fs) > w) {
+            first = all[0] + (all.size() > 1 ? " +" + (all.size() - 1) : "");
+        }
+        return Rtl.line(Rtl.split(dc, first, Ui.fs, w, 1)[0]);
+    }
+
+    // The same in full, in lines of up to LINE letters, for the team's page. By letters and not by width, as
+    // the page's title needs its height before there is anything to measure on.
+    function full(lead as String) as Array<String> {
+        var all = names(lead);
+        var out = [] as Array<String>;
+        var cur = "";
+        for (var i = 0; i < all.size(); i++) {
+            if (cur.length() > 0 && cur.length() + 3 + all[i].length() <= LINE) {
+                cur += " · " + all[i];
+                continue;
+            }
+            if (cur.length() > 0) {
+                out.add(cur);
+            }
+            cur = all[i];
+            while (cur.length() > LINE) {
+                var k = LINE;
+                while (k > 0 && !(cur.substring(k, k + 1) as String).equals(" ")) {
+                    k--;
+                }
+                k = k == 0 ? LINE : k;
+                out.add(cur.substring(0, k) as String);
+                cur = cur.substring(k, cur.length()) as String;
+                if ((cur.substring(0, 1) as String).equals(" ")) {
+                    cur = cur.substring(1, cur.length()) as String;
+                }
+            }
+        }
+        if (cur.length() > 0) {
+            out.add(cur);
+        }
+        return out;
+    }
+
     function text(v) as String {
         var s = v == null ? "" : v.toString();
-        return s.length() > 32 ? s.substring(0, 32) as String : s;
+        return s.length() > 60 ? s.substring(0, 60) as String : s;
     }
 
     // The end of a fetch: 200, or what went wrong.
@@ -264,7 +331,7 @@ module Company {
             var u = user();
             if (u != null) {
                 try {
-                    Application.Storage.setValue("rco", { "of" => u.get("co"), "t" => at, "d" => _day, "l" => led, "c" => teams } as Dictionary<String, Application.PropertyValueType>);
+                    Application.Storage.setValue("rco", { "v" => 2, "of" => u.get("co"), "t" => at, "d" => _day, "l" => led, "c" => teams } as Dictionary<String, Application.PropertyValueType>);
                 } catch (e) {
                     Application.Storage.deleteValue("rco");     // too large to keep: it is only shown
                 }
@@ -593,10 +660,10 @@ class TeamItem extends WatchUi.CustomMenuItem {
         if (!(top + under).equals(_of)) {
             _of = top + under;
             _top = Rtl.fit(dc, top, Ui.fs, w);
-            _line = Rtl.fit(dc, under, Ui.fs, w);
+            _line = lead.length() > 0 ? Company.short(dc, lead, w) : Rtl.fit(dc, under, Ui.fs, w);
         }
         var mark = all < 0 || idle ? RollDraw.EMPTY : (n == 0 ? RollDraw.TICK : n);
-        RollDraw.row(dc, _top, _line, lead.length() > 0 ? Ui.ACCENT : Graphics.COLOR_LT_GRAY,
+        RollDraw.row(dc, [_top, _line], 1, lead.length() > 0 ? Ui.ACCENT : Graphics.COLOR_LT_GRAY,
             mark, mark == RollDraw.EMPTY ? Graphics.COLOR_LT_GRAY : (n == 0 ? Ui.NOW : (Company.unexplained(t) ? Ui.MISSING : Ui.WARN)));
     }
 }
@@ -628,17 +695,21 @@ class CompanyDelegate extends WatchUi.Menu2InputDelegate {
     }
 }
 
-// One team: who is missing with no reason (red), who has one (orange), then who is here (green).
+// One team: who is missing with no reason (red), then who has one (orange). Who is here is not listed.
 class TeamMenu extends WatchUi.CustomMenu {
     private var _team;
     private var _count = 0;
     private var _of = "";
+    private var _lead = 0;              // lines of the commanders' names, and of the longest row
+    private var _lines = 2;
 
     function initialize(id) {
         _team = id;
-        CustomMenu.initialize(Graphics.getFontHeight(Ui.fs) * 82 / 45, Graphics.COLOR_BLACK, {
-            :title => new TeamTitle(id),
-            :titleItemHeight => Ui.height * 130 / 454
+        _lead = lead();
+        _lines = most();
+        CustomMenu.initialize(RollDraw.tall(_lines), Graphics.COLOR_BLACK, {
+            :title => new TeamTitle(id, _lead < 2 && _lines < 3),
+            :titleItemHeight => Ui.height * 130 / 454 + RollDraw.step() * (_lead < 2 && _lines < 3 ? _lead : _lead - 1)
         });
         add();
     }
@@ -648,16 +719,34 @@ class TeamMenu extends WatchUi.CustomMenu {
         return t != null ? t[Company.LIST] as Array<Array> : [] as Array<Array>;
     }
 
+    private function lead() as Number {
+        var t = Company.team(_team);
+        return t != null ? Company.full(t[Company.LEAD] as String).size() : 0;
+    }
+
+    private function most() as Number {
+        return RollDraw.most(list(), 0, 1);
+    }
+
     private function add() as Void {
         var all = list();
         _of = all.toString();
         for (var i = 0; i < all.size(); i++) {
-            addItem(new PersonItem(all[i][0] as String, all[i][1] as String, all[i][2] == 1));
+            addItem(new PersonItem(all[i][0] as String, all[i][1] as String, _lines));
         }
-        _count = all.size();
+        if (all.size() == 0) {
+            addItem(new HebItem(:none, "כולם נוכחים", Ui.NOW, Ui.fs));
+        }
+        _count = all.size() > 0 ? all.size() : 1;
     }
 
     function fill() as Void {
+        if (lead() != _lead || most() > _lines) {
+            // The sizes of a menu cannot change: another one in its place.
+            Company.page = new TeamMenu(_team);
+            WatchUi.switchToView(Company.page as TeamMenu, new TeamDelegate(), WatchUi.SLIDE_IMMEDIATE);
+            return;
+        }
         if (list().toString().equals(_of)) {
             return;
         }
@@ -668,44 +757,66 @@ class TeamMenu extends WatchUi.CustomMenu {
     }
 }
 
+// The team and how many are here, its commander in full, and how its count stands. With more than one line
+// of commanders, or tall rows, a round screen has no room for that: the first is orange if nobody counted.
 class TeamTitle extends WatchUi.Drawable {
     private var _team;
+    private var _state as Boolean;      // is there room for how the count stands?
 
-    function initialize(id) {
+    function initialize(id, state as Boolean) {
         Drawable.initialize({});
         _team = id;
+        _state = state;
     }
 
     function draw(dc as Dc) as Void {
         var t = Company.team(_team);
-        if (t != null) {
-            RollDraw.title(dc, t[Company.NAME] + " · " + t[Company.HERE] + "/" + t[Company.ALL], t[Company.HERE] == t[Company.ALL] ? Ui.NOW : Graphics.COLOR_WHITE,
-                Company.state(t), Company.idle(t) ? Ui.WARN : Graphics.COLOR_LT_GRAY);
+        if (t == null) {
+            return;
         }
+        var w = dc.getWidth();
+        var base = Ui.height * 130 / 454;
+        var just = Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER;
+        var lead = Company.full(t[Company.LEAD] as String);
+        var idle = Company.idle(t);
+        var y = dc.getHeight() - base * 23 / 100;
+        if (_state) {
+            dc.setColor(idle ? Ui.WARN : Graphics.COLOR_LT_GRAY, Graphics.COLOR_TRANSPARENT);
+            dc.drawText(w / 2, y, Ui.fs, Rtl.line(Company.state(t)), just);
+            y -= RollDraw.step();
+        }
+        dc.setColor(Ui.ACCENT, Graphics.COLOR_TRANSPARENT);
+        for (var i = lead.size() - 1; i >= 0; i--) {
+            dc.drawText(w / 2, y, Ui.fs, Rtl.line(lead[i]), just);
+            y -= RollDraw.step();
+        }
+        dc.setColor(t[Company.HERE] == t[Company.ALL] ? Ui.NOW : (idle && !_state ? Ui.WARN : Graphics.COLOR_WHITE), Graphics.COLOR_TRANSPARENT);
+        dc.drawText(w / 2, y + RollDraw.step() - base * 37 / 100, Ui.fl, Rtl.fit(dc, t[Company.NAME] + " · " + t[Company.HERE] + "/" + t[Company.ALL], Ui.fl, w * 2 / 3), just);
     }
 }
 
+// Someone missing, with the reason under the name.
 class PersonItem extends WatchUi.CustomMenuItem {
     private var _name as String;
     private var _why as String;
-    private var _here as Boolean;
-    private var _fit = false;
+    private var _most as Number;                    // lines there is room for
+    private var _lines = null as Array<String>?;    // ready to draw
+    private var _names = 0;                         // how many of them are the name
 
-    function initialize(name as String, why as String, here as Boolean) {
+    function initialize(name as String, why as String, most as Number) {
         CustomMenuItem.initialize(name, {});
         _name = name;
         _why = why;
-        _here = here;
+        _most = most;
     }
 
     function draw(dc as Dc) as Void {
-        if (!_fit) {
-            _fit = true;
-            var w = RollDraw.room(dc);
-            _name = Rtl.fit(dc, _name, Ui.fs, w);
-            _why = _why.length() > 0 ? Rtl.fit(dc, _why, Ui.fs, w) : "";
+        var bare = _why.length() == 0;
+        if (_lines == null) {
+            _names = RollDraw.name(dc, _name, _why, _most).size();
+            _lines = RollDraw.lines(dc, _name, _why, _most);
         }
-        RollDraw.row(dc, _name, _why, Ui.WARN, _here ? RollDraw.TICK : RollDraw.CROSS, _here ? Ui.NOW : (_why.length() > 0 ? Ui.WARN : Ui.MISSING));
+        RollDraw.row(dc, _lines as Array<String>, _names, Ui.WARN, RollDraw.CROSS, bare ? Ui.MISSING : Ui.WARN);
     }
 }
 

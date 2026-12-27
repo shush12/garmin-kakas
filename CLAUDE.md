@@ -86,13 +86,18 @@ general. Never fetch `mashov.items`: it is large and nested, and the watch could
   `Roll.tick()`, or `Roll.soon()` right after a tap; closed, the background does (`RollSend.mc`), with a run
   every 5 minutes while `rcq` waits (not on the 645 Music: there when the app opens). What was sent is
   removed from `rcq` only if it did not change meanwhile. Signing in again keeps an unsent count if it is the
-  same team (`unsure()`); disconnecting erases it. The list keeps its order while open, so nobody moves
-  from under the finger. `early()`: a tap in the first 0.7 seconds of a screen is dropped. Without it a double
+  same team (`unsure()`); disconnecting erases it. The list is always in order (`kind()`: missing with no
+  reason, missing with one, here), so whoever is marked goes down at once and the next one comes under the finger
+  (`order()`: the rows stay and get other people, as an open menu ignores `setFocus`). A tap in the first 0.4 seconds
+  after that is dropped, and for 2 seconds one that would take back the mark of who came under the finger (`_held`).
+  `early()`: a tap in the first 0.7 seconds of a screen is dropped. Without it a double
   tap on a name also wrote the first reason for them, and one on "mark all" confirmed itself. A new screen
   here must call `turned()`.
 - `Company.mc`: the whole company's roll call, read only, as the site's own summary: each team, its commander, how
   many are here, who is missing and why. A team is red only if someone is missing with no reason given, and orange
-  if everyone missing has one (`unexplained()`). `Company.on()` picks between it and the team's list: by the role (`samap`,
+  if everyone missing has one (`unexplained()`). A team's page lists only who is missing, in the same order. No text
+  there ends in an ellipsis: rows are as tall as the longest needs (`RollDraw.most()`), the title has the commanders'
+  full names, and the list of teams shortens them to first names. `Company.on()` picks between it and the team's list: by the role (`samap`,
   `samsap`, or no team of one's own), unless changed in the settings (`sRoll`, which holds the role it was
   changed in, so a new role starts over). Fetched only while open, everyone in one request
   (`split`: a team in each, once a watch could not take it whole). The commanders' names come once a day: the `users`

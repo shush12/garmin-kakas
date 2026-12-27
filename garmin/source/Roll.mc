@@ -31,6 +31,7 @@ module Roll {
     var until = 0;          // when an ended count is cleared, as the site does
     var refused = false;    // the site does not let this user count
     var menu = null;        // the list's screen, while it is open
+    var whys = null;        // the one over it, of who is missing, to write why
 
     var _q = null;          // changes to send: see queue()
     var _sent = null;       // what the request on its way holds
@@ -46,6 +47,8 @@ module Roll {
     var _direct = null;     // the request (DirectRoll.mc)
     var _code = 0;          // the last answer's
     var _turned = -10000;   // when a screen of the roll call last opened or closed
+    var _held = "";         // who is here and came under the finger then: see the delegate
+    var _moved = -10000;    // when people last changed places in the list
 
     function now() as Number {
         return Time.now().value();
@@ -81,6 +84,18 @@ module Roll {
 
     function waiting() as Boolean {
         return _q != null;
+    }
+
+    // The rows just moved: a tap now was meant for whoever was there before. (A double tap on a name would
+    // mark the next one too.)
+    function moved(wait as Number) as Boolean {
+        var ms = System.getTimer() - _moved;
+        return ms >= 0 && ms < wait;
+    }
+
+    // Where a person goes in the list: missing with no reason, missing with one, here.
+    function kind(p as Array) as Number {
+        return p[HERE] == 1 ? 2 : ((p[WHY] as String).length() > 0 ? 1 : 0);
     }
 
     function failing() as Boolean {
@@ -524,6 +539,10 @@ module Roll {
 
     function redraw() as Void {
         if (menu != null) {
+            (menu as RollMenu).order();
+            if (whys != null) {
+                (whys as RollMenu).order();
+            }
             WatchUi.requestUpdate();
         }
     }
@@ -547,15 +566,17 @@ class RollAnswer {
 }
 
 // The team, as one of the watch's own menus. A tap or START marks a person, or takes the mark
-// back. The order is the site's when the list opens (who is missing without a reason, with one,
-// who is here) and then stays, so that nobody moves from under the finger.
+// back. First who is missing without a reason, then with one, then who is here: whoever is marked goes
+// down there at once, and the next one to count comes under the finger.
 class RollMenu extends WatchUi.CustomMenu {
     private var _count = 0;
+    private var _lines as Number;       // of text there is room for in a row
     private var _absent as Boolean;     // the second list: who is missing, to write why
 
     function initialize(absent as Boolean) {
         _absent = absent;
-        CustomMenu.initialize(Graphics.getFontHeight(Ui.fs) * 82 / 45, Graphics.COLOR_BLACK, {
+        _lines = RollDraw.most(Roll.people as Array<Array>?, Roll.NAME, Roll.WHY);
+        CustomMenu.initialize(RollDraw.tall(_lines), Graphics.COLOR_BLACK, {
             :title => new RollTitle(absent),
             :titleItemHeight => Ui.height * 130 / 454
         });
@@ -572,8 +593,8 @@ class RollMenu extends WatchUi.CustomMenu {
         for (var kind = 0; kind < (_absent ? 2 : 3); kind++) {
             for (var i = 0; i < all.size(); i++) {
                 var p = all[i];
-                if ((p[Roll.HERE] == 1 ? 2 : ((p[Roll.WHY] as String).length() > 0 ? 1 : 0)) == kind) {
-                    put(new RollItem(p[Roll.ID] as String));
+                if (Roll.kind(p) == kind) {
+                    put(new RollItem(p[Roll.ID] as String, _lines));
                 }
             }
         }
@@ -594,7 +615,30 @@ class RollMenu extends WatchUi.CustomMenu {
         _count++;
     }
 
-    // A new list came. If it has the same people, nothing moves: they draw themselves again.
+    // Everyone to their place. The rows stay, and each gets the person who is there now.
+    function order() as Void {
+        var all = Roll.people as Array<Array>?;
+        var was = [] as Array<String>;
+        for (var i = 0; i < _count && getItem(i) instanceof RollItem; i++) {
+            was.add((getItem(i) as RollItem).id);
+        }
+        var ids = [] as Array<String>;
+        for (var kind = 0; all != null && kind < 3; kind++) {
+            for (var i = 0; i < all.size(); i++) {
+                if (Roll.kind(all[i]) == kind && was.indexOf(all[i][Roll.ID] as String) >= 0) {
+                    ids.add(all[i][Roll.ID] as String);
+                }
+            }
+        }
+        for (var i = 0; ids.size() == was.size() && i < was.size(); i++) {
+            if (!ids[i].equals(was[i])) {
+                (getItem(i) as RollItem).id = ids[i];
+                Roll._moved = System.getTimer();
+            }
+        }
+    }
+
+    // A new list came. If it has the same people, they only change places.
     function fill() as Void {
         var all = Roll.people as Array?;
         var same = 0;
@@ -605,6 +649,7 @@ class RollMenu extends WatchUi.CustomMenu {
             }
         }
         if (_absent ? same > 0 : (all != null && all.size() > 0 && same == all.size())) {
+            order();
             return;
         }
         for (var i = _count - 1; i >= 0; i--) {
@@ -642,22 +687,24 @@ class RollTitle extends WatchUi.Drawable {
 }
 
 class RollItem extends WatchUi.CustomMenuItem {
-    private var _id as String;
+    var id as String;               // the person in this row now
+    private var _most as Number;    // lines of text there is room for
     private var _of = null;         // the name and reason the lines below were made from
     private var _why = null;
-    private var _name = "";
-    private var _line = "";
+    private var _lines = [] as Array<String>;
+    private var _names = 0;         // how many of them are the name
 
-    function initialize(id as String) {
-        CustomMenuItem.initialize(id, {});
-        _id = id;
+    function initialize(who as String, most as Number) {
+        CustomMenuItem.initialize(:person, {});
+        id = who;
+        _most = most;
     }
 
     // Looked up each time, since every answer brings a new list.
     function person() as Array? {
         var all = Roll.people as Array<Array>?;
         for (var i = 0; all != null && i < all.size(); i++) {
-            if (_id.equals(all[i][Roll.ID])) {
+            if (id.equals(all[i][Roll.ID])) {
                 return all[i];
             }
         }
@@ -669,15 +716,15 @@ class RollItem extends WatchUi.CustomMenuItem {
         if (p == null) {
             return;
         }
-        if (!(p[Roll.NAME] as String).equals(_of) || !(p[Roll.WHY] as String).equals(_why)) {
-            _of = p[Roll.NAME];
-            _why = p[Roll.WHY];
-            var w = RollDraw.room(dc);
-            _name = Rtl.fit(dc, _of as String, Ui.fs, w);
-            _line = (_why as String).length() > 0 ? Rtl.fit(dc, _why as String, Ui.fs, w) : "";
-        }
         var on = p[Roll.HERE] == 1;
-        RollDraw.row(dc, _name, on ? "" : _line, Ui.WARN, on ? RollDraw.TICK : RollDraw.EMPTY, on ? Ui.NOW : (_line.length() > 0 ? Ui.WARN : Graphics.COLOR_LT_GRAY));
+        var why = on ? "" : p[Roll.WHY] as String;
+        if (!(p[Roll.NAME] as String).equals(_of) || !why.equals(_why)) {
+            _of = p[Roll.NAME];
+            _why = why;
+            _names = RollDraw.name(dc, _of as String, why, _most).size();
+            _lines = RollDraw.lines(dc, _of as String, why, _most);
+        }
+        RollDraw.row(dc, _lines, _names, Ui.WARN, on ? RollDraw.TICK : RollDraw.EMPTY, on ? Ui.NOW : (why.length() > 0 ? Ui.WARN : Ui.MISSING));
     }
 }
 
@@ -707,8 +754,8 @@ module RollDraw {
         return right(dc) - (left > 8 ? left : 8);
     }
 
-    // A name, a line under it, and the circle at their side.
-    function row(dc as Dc, name as String, line as String, under as Number, mark as Number, color as Number) as Void {
+    // The lines, of which the first `white` are the name, and the circle at their side.
+    function row(dc as Dc, lines as Array<String>, white as Number, under as Number, mark as Number, color as Number) as Void {
         Ui.smooth(dc);
         var h = dc.getHeight();
         var r = radius();
@@ -733,14 +780,41 @@ module RollDraw {
         }
         dc.setPenWidth(1);
         var just = Graphics.TEXT_JUSTIFY_RIGHT | Graphics.TEXT_JUSTIFY_VCENTER;
-        var two = line.length() > 0;
-        var step = dc.getFontHeight(Ui.fs) * 36 / 45;
-        dc.setColor(Graphics.COLOR_WHITE, Graphics.COLOR_TRANSPARENT);
-        dc.drawText(right(dc), two ? (h - step) / 2 : h / 2, Ui.fs, name, just);
-        if (two) {
-            dc.setColor(under, Graphics.COLOR_TRANSPARENT);
-            dc.drawText(right(dc), (h + step) / 2, Ui.fs, line, just);
+        var y = (h - (lines.size() - 1) * step()) / 2;
+        for (var i = 0; i < lines.size(); i++) {
+            dc.setColor(i < white ? Graphics.COLOR_WHITE : under, Graphics.COLOR_TRANSPARENT);
+            dc.drawText(right(dc), y + i * step(), Ui.fs, lines[i], just);
         }
+    }
+
+    // How many lines of text a row needs, so that no name or reason is cut: all rows of a menu are as tall
+    // as the longest. By letters: there is nothing to measure on yet.
+    function most(all as Array<Array>?, name as Number, why as Number) as Number {
+        var n = 2;
+        for (var i = 0; all != null && i < all.size(); i++) {
+            var k = ((all[i][name] as String).length() + 14) / 15 + ((all[i][why] as String).length() + 14) / 15;
+            n = k > n ? k : n;
+        }
+        return n < 4 ? n : 4;
+    }
+
+    function tall(lines as Number) as Number {
+        return step() * lines + Graphics.getFontHeight(Ui.fs) * 10 / 45;
+    }
+
+    // A name, and a reason under it, in that many lines at most.
+    function name(dc as Dc, name as String, why as String, most as Number) as Array<String> {
+        return Rtl.few(dc, name, Ui.fs, room(dc), why.length() > 0 ? most - 1 : most);
+    }
+
+    function lines(dc as Dc, name as String, why as String, most as Number) as Array<String> {
+        var out = RollDraw.name(dc, name, why, most);
+        return why.length() > 0 ? out.addAll(Rtl.few(dc, why, Ui.fs, room(dc), most - out.size())) as Array<String> : out;
+    }
+
+    // From one line of text to the next.
+    function step() as Number {
+        return Graphics.getFontHeight(Ui.fs) * 36 / 45;
     }
 
     function title(dc as Dc, text as String, color as Number, note as String, dim as Number) as Void {
@@ -779,6 +853,7 @@ module RollMenus {
     function open() as RollMenu {
         Roll.load();
         Roll.settle();
+        Roll.whys = null;
         var m = new RollMenu(false);
         Roll.menu = m;
         Roll.soon(500);     // not while it slides in
@@ -833,20 +908,28 @@ class RollDelegate extends WatchUi.Menu2InputDelegate {
         var id = item.getId();
         if (item instanceof RollItem) {
             var p = item.person();
-            if (p == null) {
+            // Marking one after the other with the finger in one place ends on someone who is here already:
+            // for two seconds a tap does not take that mark back. (An open menu cannot be scrolled from here.)
+            if (p == null || Roll.moved(400) || (Roll._held.equals(item.id) && Roll.moved(2000))) {
                 return;
             }
             if (_absent) {
                 RollMenus.reasons(p);
                 return;
             }
+            Roll._held = "";
             Roll.toggle(p);
             if (Attention has :vibrate) {
                 Attention.vibrate([new Attention.VibeProfile(40, p[Roll.HERE] == 1 ? 40 : 120)]);
             }
+            var next = item.person();
+            if (p[Roll.HERE] == 1 && next != null && next[Roll.HERE] == 1) {
+                Roll._held = item.id;
+            }
         } else if (id == :why) {
             Roll.turned();
-            WatchUi.pushView(new RollMenu(true), new RollDelegate(true), WatchUi.SLIDE_LEFT);
+            Roll.whys = new RollMenu(true);
+            WatchUi.pushView(Roll.whys as RollMenu, new RollDelegate(true), WatchUi.SLIDE_LEFT);
         } else if (id == :all) {
             RollMenus.sure("לסמן את כולם?", :all, "סימון כולם");
         } else if (id == :finish) {
@@ -857,6 +940,7 @@ class RollDelegate extends WatchUi.Menu2InputDelegate {
     }
 
     function onBack() as Void {
+        Roll.whys = null;
         if (!_absent) {
             if (Swipe.echo()) {
                 return;     // the swipe that opened it, which is BACK as well
@@ -909,7 +993,7 @@ class RollReasonDelegate extends WatchUi.Menu2InputDelegate {
             return;
         }
         Roll.turned();
-        var p = new RollItem(_id).person();
+        var p = new RollItem(_id, 2).person();
         if (p != null) {
             Roll.because(p, item.getId() as String);
         }
