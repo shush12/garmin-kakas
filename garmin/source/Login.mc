@@ -78,7 +78,7 @@ module Session {
         Application.Storage.deleteValue("rme");
         Application.Storage.deleteValue("rcn");
         RollKept.base = null;
-        RollKept.synced = 0;
+        Application.Storage.deleteValue("rcs");
     }
 }
 
@@ -145,15 +145,21 @@ class Refresh {
     }
 }
 
-// What the summary (Direct.mc) and the roll call (DirectRoll.mc) share: an access token first,
-// and requests to the site's tables with it.
+// What the summary (Direct.mc) and the roll calls (DirectRoll.mc, Company.mc) share: an access token
+// first, then a list of requests to the site, a few out at once, since each takes a second or more over
+// Bluetooth. A subclass says what each request is (send()), takes its answer in (took()), and what comes
+// when all of them are done (next()).
 (:background)
 class DirectBase {
-    var since = 0;                          // when the last request was sent
+    var since = 0;                          // when the last request was sent, or answered
     var dead = false;                       // given up on: an answer that still comes is not used
 
     protected var _company = "";
-    protected var _step = "";               // the request on its way, for error messages
+    protected var _step = "";               // the request that failed, for error messages
+    protected var _todo as Array<Array> = [];   // [what, its index or id] still to send
+    protected var _out = 0;                 // requests that are out, and how many may be
+    protected var _lanes = 3;
+    private var _run = 0;                   // an answer to an earlier list is not for this one
     private var _retried = false;           // a data call got 401 and the token was refreshed
 
     function initialize() {
@@ -176,86 +182,136 @@ class DirectBase {
     function failed(why as Number or String) as Void {
     }
 
+    protected function send(what as Number, x) as Void {
+    }
+
+    // False: nothing more to do here (it failed, or another list has begun).
+    protected function took(what as Number, x, code as Number, data) as Boolean {
+        return true;
+    }
+
+    protected function next() as Void {
+    }
+
+    // The user has the answer already: what is left may wait for another time.
+    protected function quiet() as Boolean {
+        return false;
+    }
+
+    protected function begin(todo as Array<Array>) as Void {
+        stop();
+        _todo = todo;
+        pump();
+    }
+
+    // Answers that still come are not waited for.
+    protected function stop() as Void {
+        _run++;
+        _out = 0;
+        _todo = [] as Array<Array>;
+    }
+
+    private function pump() as Void {
+        while (_out < _lanes && _todo.size() > 0) {
+            var it = _todo[0];
+            _todo = _todo.slice(1, null);
+            _out++;
+            send(it[0] as Number, it[1]);
+        }
+        if (_out == 0) {
+            next();
+        }
+    }
+
+    function onAnswer(code as Number, data as Dictionary or String or ByteArray or PersistedContent.Iterator or Null, context as Object) as Void {
+        var c = context as Array;
+        if (dead || c[0] != _run) {
+            return;
+        }
+        since = Time.now().value();
+        _out--;
+        if (code == Communications.BLE_QUEUE_FULL && _out > 0) {
+            _lanes = _out;          // too many at once for this phone: wait for the others
+            _todo = ([[c[1], c[2]]] as Array<Array>).addAll(_todo) as Array<Array>;
+            return;
+        }
+        if (code == 401 && quiet()) {
+            return;
+        }
+        if (code == 401 && !_retried) {
+            // The access token was refused: get a new one once, and start over (ready()).
+            _retried = true;
+            stop();
+            Application.Storage.deleteValue("access");
+            Session.renew(self);
+            return;
+        }
+        if (took(c[1] as Number, c[2], code, data)) {
+            pump();
+        }
+    }
+
     protected function uid() as String {
         return Application.Storage.getValue("uid") as String;
     }
 
-    protected function auth() as Dictionary {
+    // GET /rest/v1/<path>. `one`: the answer is a single row (the object Accept header), else a list.
+    protected function get(path as String, one as Boolean, what as Number, x) as Void {
+        request(Communications.HTTP_REQUEST_METHOD_GET, "/rest/v1/" + path, null, null, one, what, x);
+    }
+
+    protected function post(path as String, body as Dictionary, prefer as String?, what as Number, x) as Void {
+        request(Communications.HTTP_REQUEST_METHOD_POST, path, body, prefer, false, what, x);
+    }
+
+    private function request(how as Communications.HttpRequestMethod, path as String, body as Dictionary?, prefer as String?, one as Boolean, what as Number, x) as Void {
+        since = Time.now().value();
         var h = { "apikey" => Site.ANON, "Authorization" => "Bearer " + Application.Storage.getValue("access") };
         // The site sends the active company on every REST call, and its policies read it.
         if (_company.length() > 0) {
             h.put("x-acting-company", _company);
         }
-        return h;
-    }
-
-    // GET /rest/v1/<path>. `one`: the answer is a single row (the object Accept header), else a
-    // list. Lists come as Arrays although the SDK's callback type does not name them.
-    protected function get(path as String, one as Boolean, cb as Method) as Void {
-        since = Time.now().value();
-        var h = auth();
-        h.put("Accept", one ? "application/vnd.pgrst.object+json" : "application/json");
-        Communications.makeWebRequest(Site.URL + "/rest/v1/" + path, null,
-            { :method => Communications.HTTP_REQUEST_METHOD_GET, :headers => h, :responseType => Communications.HTTP_RESPONSE_CONTENT_TYPE_JSON },
-            cb);
-    }
-
-    protected function post(path as String, body as Dictionary, prefer as String?, cb as Method) as Void {
-        since = Time.now().value();
-        var h = auth();
-        h.put("Content-Type", Communications.REQUEST_CONTENT_TYPE_JSON);
+        if (body != null) {
+            h.put("Content-Type", Communications.REQUEST_CONTENT_TYPE_JSON);
+        } else {
+            h.put("Accept", one ? "application/vnd.pgrst.object+json" : "application/json");
+        }
         if (prefer != null) {
             h.put("Prefer", prefer);
         }
         Communications.makeWebRequest(Site.URL + path, body,
-            { :method => Communications.HTTP_REQUEST_METHOD_POST, :headers => h, :responseType => Communications.HTTP_RESPONSE_CONTENT_TYPE_JSON },
-            cb);
+            { :method => how, :headers => h, :responseType => Communications.HTTP_RESPONSE_CONTENT_TYPE_JSON, :context => [_run, what, x] },
+            method(:onAnswer));
     }
 
-    // A 401 on data means the access token was refused: get a new one once, and start over.
-    protected function refusedToken(code as Number) as Boolean {
-        if (code == 401 && !_retried) {
-            _retried = true;
-            Application.Storage.deleteValue("access");
-            Session.renew(self);
-            return true;
-        }
-        return false;
+    // ---------- my own row: company, team, arrays, and my role ----------
+
+    protected function askMe(what as Number) as Void {
+        get("users?select=company_id,team,role,permissions_role,position,display_name,course_array_member(array_id)&id=eq." + uid(), true, what, null);
     }
 
-    // An answer to use: true, or this has ended with its error.
-    protected function ok(code as Number, data, list as Boolean) as Boolean {
-        if (refusedToken(code)) {
-            return false;
-        }
-        var good = code == 200 && data != null && (list ? (data as Object) instanceof Array : data instanceof Dictionary);
-        if (!good) {
-            failed(code == 200 ? -400 : code);
-        }
-        return good;
-    }
-
-    // ---------- my own row, for the roll call ----------
-
-    // The whole row, as the site reads it: whether I may count depends on several of its fields.
-    protected function askMe(all as Boolean, cb as Method) as Void {
-        _step = "u";
-        get("users?select=" + (all ? "*" : "id,company_id,team,role,permissions_role,position,display_name") + "&id=eq." + uid(), true, cb);
-    }
-
-    // Keeps what the roll call needs of it. "ok": the site's rule for who may count (course staff only
-    // look). "all": the company commander's deputies, who see every team (Company.mc).
+    // Keeps what is needed of it. "ok": the site's rule for who may count (course staff only look).
+    // "all": the company commander's deputies, who see every team (Company.mc).
     protected function keepMe(d as Dictionary) as Dictionary {
-        var team = d["team"];
-        var name = d["display_name"] instanceof String ? d["display_name"] : d["full_name"];
         var may = "admin".equals(d["role"])
             || ["ktzin_kaksia", "segel_rohav"].indexOf(d["permissions_role"]) >= 0
             || ["kaah", "platoon_commander", "samam", "samap", "samsap"].indexOf(d["position"]) >= 0;
+        var arrays = [] as Array<String>;
+        var am = d["course_array_member"];
+        if (am instanceof Array) {
+            for (var i = 0; i < am.size(); i++) {
+                var a = am[i];
+                if (a instanceof Dictionary && a["array_id"] instanceof String) {
+                    arrays.add(a["array_id"] as String);
+                }
+            }
+        }
         var user = {
             "t" => Time.now().value(),
             "co" => d["company_id"] instanceof String ? d["company_id"] : "",
-            "team" => team instanceof String ? team : "",
-            "name" => name instanceof String ? name : "",
+            "team" => d["team"] instanceof String ? d["team"] : "",
+            "name" => d["display_name"] instanceof String ? d["display_name"] : "",
+            "ar" => arrays,
             "cmd" => "platoon_commander".equals(d["position"]) ? 1 : 0,
             "all" => ["samap", "samsap"].indexOf(d["position"]) >= 0 ? 1 : 0,
             "ok" => may && d["company_id"] instanceof String ? 1 : 0

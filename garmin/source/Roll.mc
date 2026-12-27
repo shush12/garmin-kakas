@@ -323,9 +323,10 @@ module Roll {
             return;
         }
         var age = t - _got;
-        var get = Company.on() ? false : people == null ? !refused
+        var get = people == null ? !refused
             : (menu != null ? age >= OPEN || RollKept.again : (age >= CLOSED && Store.every() != 0));
-        if (_q != null || get) {
+        // Company.on() last: it reads Storage, and this runs every few seconds.
+        if (_q != null || (get && !Company.on())) {
             send();
         }
     }
@@ -676,12 +677,17 @@ class RollItem extends WatchUi.CustomMenuItem {
             _line = (_why as String).length() > 0 ? Rtl.fit(dc, _why as String, Ui.fs, w) : "";
         }
         var on = p[Roll.HERE] == 1;
-        RollDraw.row(dc, _name, on ? "" : _line, on ? Ui.NOW : (_line.length() > 0 ? Ui.WARN : Graphics.COLOR_LT_GRAY), on, 0);
+        RollDraw.row(dc, _name, on ? "" : _line, Ui.WARN, on ? RollDraw.TICK : RollDraw.EMPTY, on ? Ui.NOW : (_line.length() > 0 ? Ui.WARN : Graphics.COLOR_LT_GRAY));
     }
 }
 
 // What the team's list and the company's (Company.mc) draw alike.
 module RollDraw {
+    // What is in the circle: one of these, or a number.
+    const EMPTY = 0;
+    const TICK = -1;
+    const CROSS = -2;
+
     // The item reaches the screen's right edge, but not its left one (see EventItem).
     function edge() as Number {
         return Ui.width * (Ui.rect ? 5 : 17) / 100;
@@ -701,21 +707,27 @@ module RollDraw {
         return right(dc) - (left > 8 ? left : 8);
     }
 
-    // A circle (ticked, or with a number in it, or empty), a name, and a line under it.
-    function row(dc as Dc, name as String, line as String, color as Number, tick as Boolean, n as Number) as Void {
+    // A name, a line under it, and the circle at their side.
+    function row(dc as Dc, name as String, line as String, under as Number, mark as Number, color as Number) as Void {
         Ui.smooth(dc);
         var h = dc.getHeight();
         var r = radius();
         var x = dc.getWidth() - edge() - r;
         dc.setPenWidth(r / 5 + 1);
         dc.setColor(color, Graphics.COLOR_TRANSPARENT);
-        if (tick) {
+        if (mark == TICK) {
             dc.fillCircle(x, h / 2, r);
             dc.setColor(Graphics.COLOR_BLACK, Graphics.COLOR_TRANSPARENT);
             dc.drawLine(x - r * 5 / 10, h / 2, x - r / 8, h / 2 + r * 4 / 10);
             dc.drawLine(x - r / 8, h / 2 + r * 4 / 10, x + r * 5 / 10, h / 2 - r * 4 / 10);
-        } else if (n > 0) {
-            Ui.badge(dc, x, h / 2, r, n, color);
+        } else if (mark == CROSS) {
+            var d = r * 4 / 10;
+            dc.fillCircle(x, h / 2, r);
+            dc.setColor(Graphics.COLOR_BLACK, Graphics.COLOR_TRANSPARENT);
+            dc.drawLine(x - d, h / 2 - d, x + d, h / 2 + d);
+            dc.drawLine(x - d, h / 2 + d, x + d, h / 2 - d);
+        } else if (mark > 0) {
+            Ui.badge(dc, x, h / 2, r, mark, color);
         } else {
             dc.drawCircle(x, h / 2, r - 1);
         }
@@ -726,7 +738,7 @@ module RollDraw {
         dc.setColor(Graphics.COLOR_WHITE, Graphics.COLOR_TRANSPARENT);
         dc.drawText(right(dc), two ? (h - step) / 2 : h / 2, Ui.fs, name, just);
         if (two) {
-            dc.setColor(color, Graphics.COLOR_TRANSPARENT);
+            dc.setColor(under, Graphics.COLOR_TRANSPARENT);
             dc.drawText(right(dc), (h + step) / 2, Ui.fs, line, just);
         }
     }

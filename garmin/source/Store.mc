@@ -28,6 +28,7 @@ module Store {
         Application.Storage.deleteValue("gl");
         Application.Storage.deleteValue("evs");
         Application.Storage.deleteValue("got");
+        Application.Storage.deleteValue("full");
     }
 
     // The full summary (Saved.summary() reads it) and its events(), until drop().
@@ -66,6 +67,7 @@ module Store {
         if (lite) {
             Application.Storage.setValue("lite", d);
         } else {
+            Application.Storage.setValue("full", Time.now().value());
             Application.Storage.setValue("sum", d);
             Application.Storage.deleteValue("lite");
         }

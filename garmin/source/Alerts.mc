@@ -3,8 +3,7 @@
 // The Venu 2 has no notifications API, so this is Background.requestApplicationWake. Its
 // prompt is in the system font, which has no Hebrew: the event's name shows in the app.
 // The next background run is set for just before the next alert (or the brief), or for the
-// next fetch, whichever comes first. If the user set to fetch less often than every 15 minutes, a
-// run for an alert does not fetch.
+// next fetch, whichever comes first. A run for an alert does not fetch unless it is time to.
 import Toybox.Application;
 import Toybox.Background;
 import Toybox.Lang;
@@ -76,8 +75,8 @@ module Alerts {
         }
     }
 
-    // Minutes until it is time to fetch: 0 for now, NEVER if only by hand. At 15 minutes every
-    // run fetches, also one that is for an alert. A few minutes early counts as on time, so
+    // Minutes until it is time to fetch: 0 for now, NEVER if only by hand. A run for an alert
+    // soon after a fetch does not fetch. A few minutes early counts as on time, so
     // that a run is not followed by another just for the fetch.
     function untilFetch() as Number {
         var every = Store.every();
@@ -85,7 +84,7 @@ module Alerts {
             return NEVER;
         }
         var got = Application.Storage.getValue("got");
-        if (every <= Store.REFRESH || !(got instanceof Number)) {
+        if (!(got instanceof Number)) {
             return 0;
         }
         var left = every - (Time.now().value() - got) / 60;
@@ -117,7 +116,7 @@ module Alerts {
         var lead = Store.alertLead();
         var brief = Store.briefOn();
         var left = untilFetch();
-        if (lead == 0 && !brief && Store.every() == Store.REFRESH) {
+        if (lead == 0 && !brief && left == 0 && Store.every() == Store.REFRESH) {
             // Nothing to time: every 15 minutes, as before alerts existed.
             Background.registerForTemporalEvent(new Time.Duration(Store.REFRESH * 60));
             return;

@@ -25,7 +25,7 @@ class DirectRoll extends DirectBase {
 
     private const READ = 90;        // seconds a list that was read is good enough to write by
 
-    private enum { MEMBERS, SETTINGS, LOGS, MEMBER, MARK_LOG, SETTING, COUNT_LOG, SYNC, NAMES, ROSTER }
+    private enum { MEMBERS, SETTINGS, LOGS, MEMBER, MARK_LOG, SETTING, COUNT_LOG, SYNC, NAMES, ROSTER, ME }
     private enum { FIRST_SYNC, READING, WRITING, STATS, AFTER }
 
     private var _q as Dictionary;
@@ -45,11 +45,7 @@ class DirectRoll extends DirectBase {
     private var _told = false;      // the answer was given
     private var _bg as Boolean;
 
-    private var _todo as Array<Array<Number>> = [];     // [what, index] still to send
     private var _phase = 0;
-    private var _out = 0;           // requests that are out, and how many may be
-    private var _lanes = 3;
-    private var _run = 0;           // an answer to an earlier run is not for this one
 
     // `bg`: from the background, which ends with the answer.
     function initialize(q as Dictionary, bg as Boolean, done as Method) {
@@ -81,7 +77,7 @@ class DirectRoll extends DirectBase {
         if (user instanceof Dictionary) {
             known(user);
         } else {
-            askMe(true, method(:onMe));
+            go(READING, [[ME, 0]] as Array<Array>);
         }
     }
 
@@ -92,8 +88,7 @@ class DirectRoll extends DirectBase {
 
     private function end(code as Number, data as Dictionary?) as Void {
         if (code != 200) {
-            _run++;                     // the rest is not waited for
-            _todo = [];
+            stop();                     // the rest is not waited for
             RollKept.base = null;       // who knows what was written
         }
         if (!dead && !_told) {
@@ -103,10 +98,8 @@ class DirectRoll extends DirectBase {
         }
     }
 
-    function onMe(code as Number, data as Dictionary or String or ByteArray or PersistedContent.Iterator or Null) as Void {
-        if (!dead && ok(code, data, false)) {
-            known(keepMe(data as Dictionary));
-        }
+    protected function quiet() as Boolean {
+        return _told;
     }
 
     private function known(user as Dictionary) as Void {
@@ -140,58 +133,18 @@ class DirectRoll extends DirectBase {
 
     // ---------- requests, a few at once ----------
 
-    private function begin(phase as Number, todo as Array<Array<Number>>) as Void {
+    private function go(phase as Number, todo as Array<Array>) as Void {
         _phase = phase;
-        _todo = todo;
-        _run++;
-        _out = 0;
-        pump();
-    }
-
-    private function pump() as Void {
-        while (_out < _lanes && _todo.size() > 0) {
-            var it = _todo[0];
-            _todo = _todo.slice(1, null);
-            _out++;
-            send(it[0], it[1]);
-        }
-        if (_out == 0) {
-            next();
-        }
-    }
-
-    function onAnswer(code as Number, data as Dictionary or String or ByteArray or PersistedContent.Iterator or Null, context as Object) as Void {
-        var c = context as Array<Number>;
-        if (dead || c[0] != _run) {
-            return;
-        }
-        since = Time.now().value();
-        _out--;
-        if (code == Communications.BLE_QUEUE_FULL && _out > 0) {
-            // Too many at once for this phone: wait for the others.
-            _lanes = _out;
-            _todo = ([[c[1], c[2]]] as Array<Array<Number>>).addAll(_todo) as Array<Array<Number>>;
-            return;
-        }
-        if (code == 401 && _told) {
-            return;                     // what is left can wait for another time
-        }
-        if (refusedToken(code)) {
-            _run++;
-            return;                     // ready() starts over
-        }
-        if (took(c[1], c[2], code, data)) {
-            pump();
-        }
+        begin(todo);
     }
 
     // The phase is done.
-    private function next() as Void {
+    protected function next() as Void {
         if (_phase == FIRST_SYNC) {
             read();
         } else if (_phase == READING) {
-            if (_rows.size() == 0 && !changed() && Time.now().value() - RollKept.synced > 60) {
-                begin(FIRST_SYNC, [[SYNC, 0]]);     // the site makes the list the first time
+            if (_rows.size() == 0 && !changed() && RollKept.old(60)) {
+                go(FIRST_SYNC, [[SYNC, 0]]);     // the site makes the list the first time
                 return;
             }
             RollKept.base = { "t" => Time.now().value(), "of" => _company + _team, "rows" => _rows, "id" => _setting, "s" => _started, "e" => _ended, "a" => _minutes };
@@ -203,14 +156,14 @@ class DirectRoll extends DirectBase {
             // Then what makes the next list better: who joined the team, by the site's own function,
             // as its page calls it, and the names.
             var todo = [] as Array<Array<Number>>;
-            if (Time.now().value() - RollKept.synced > 300) {
+            if (RollKept.old(3600)) {
                 todo.add([SYNC, 0]);
             }
             if (!named()) {
                 todo.add([NAMES, 0]);
             }
             if (todo.size() > 0) {
-                begin(AFTER, todo);
+                go(AFTER, todo);
             }
         } else if (_phase == WRITING) {
             if (!_bg) {
@@ -218,7 +171,7 @@ class DirectRoll extends DirectBase {
             }
             if (_bg || _stats.size() > 0) {
                 _lanes = _bg ? _lanes : 2;
-                begin(STATS, _stats);
+                go(STATS, _stats);
             }
         } else if (_phase == STATS && _bg) {
             view();
@@ -230,12 +183,12 @@ class DirectRoll extends DirectBase {
         if (changed()) {
             todo.add([LOGS, 0]);
         }
-        begin(READING, todo);
+        go(READING, todo);
     }
 
     private function write() as Void {
         var todo = plan(_logs);
-        begin(WRITING, todo);
+        go(WRITING, todo);
     }
 
     private function list(data) as Array<Dictionary> {
@@ -243,7 +196,17 @@ class DirectRoll extends DirectBase {
     }
 
     // Takes an answer in. False: it failed, and that was the end.
-    private function took(what as Number, i as Number, code as Number, data) as Boolean {
+    protected function took(what as Number, x, code as Number, data) as Boolean {
+        var i = x as Number;
+        if (what == ME) {
+            if (code != 200 || !((data as Object?) instanceof Dictionary)) {
+                _step = "u";
+                failed(code == 200 ? -400 : code);
+            } else {
+                known(keepMe(data as Dictionary));
+            }
+            return false;
+        }
         var good = (code == 200 || code == 201) && data instanceof Array;
         if (what == SYNC) {
             return true;                // the list is good enough without it
@@ -416,25 +379,29 @@ class DirectRoll extends DirectBase {
 
     // ---------- writing, one row at a time ----------
 
-    private function send(what as Number, i as Number) as Void {
-        if (what == MEMBERS) {
-            ask("roll_call_member?select=id,user_id,full_name,is_present,absence_reason,sort_order" + mine() + "&order=sort_order.asc&limit=100", [_run, what, i]);
+    protected function send(what as Number, x) as Void {
+        var i = x as Number;
+        if (what == ME) {
+            askMe(what);
+            return;
+        } else if (what == MEMBERS) {
+            get("roll_call_member?select=id,user_id,full_name,is_present,absence_reason,sort_order" + mine() + "&order=sort_order.asc&limit=100", false, what, i);
             return;
         } else if (what == SETTINGS) {
-            ask("roll_call_setting?select=id,count_started_at,count_finished_at,auto_clear_minutes" + mine() + "&limit=1", [_run, what, i]);
+            get("roll_call_setting?select=id,count_started_at,count_finished_at,auto_clear_minutes" + mine() + "&limit=1", false, what, i);
             return;
         } else if (what == LOGS) {
-            ask("roll_call_count_log?select=finished_at" + mine() + "&order=finished_at.desc&limit=20", [_run, what, i]);
+            get("roll_call_count_log?select=finished_at" + mine() + "&order=finished_at.desc&limit=20", false, what, i);
             return;
         } else if (what == NAMES) {
-            ask("users?select=id,display_name,position,team&company_id=eq." + _company + "&team=eq." + _team + "&limit=100", [_run, what, i]);
+            get("users?select=id,display_name,position,team&company_id=eq." + _company + "&team=eq." + _team + "&limit=100", false, what, i);
             return;
         } else if (what == SYNC) {
-            RollKept.synced = Time.now().value();
-            tell("/rest/v1/rpc/sync_roll_call_members", { "p_company_id" => _company }, null, [_run, what, i]);
+            RollKept.sync();
+            post("/rest/v1/rpc/sync_roll_call_members", { "p_company_id" => _company }, null, what, i);
             return;
         } else if (what == ROSTER) {
-            tell("/functions/v1/getRoster", { "company_id" => _company }, null, [_run, what, i]);
+            post("/functions/v1/getRoster", { "company_id" => _company }, null, what, i);
             return;
         }
         var row = { "company_id" => _company, "team" => _me.get("team") };
@@ -496,31 +463,7 @@ class DirectRoll extends DirectBase {
     }
 
     private function put(what as Number, i as Number, table as String, row as Dictionary, there as Boolean) as Void {
-        tell("/rest/v1/" + table + "?select=id", row, there ? "resolution=merge-duplicates,return=representation" : "return=representation", [_run, what, i]);
-    }
-
-    private function ask(path as String, context as Array<Number>) as Void {
-        request(Communications.HTTP_REQUEST_METHOD_GET, "/rest/v1/" + path, null, null, context);
-    }
-
-    private function tell(path as String, body as Dictionary, prefer as String?, context as Array<Number>) as Void {
-        request(Communications.HTTP_REQUEST_METHOD_POST, path, body, prefer, context);
-    }
-
-    private function request(how as Communications.HttpRequestMethod, path as String, body as Dictionary?, prefer as String?, context as Array<Number>) as Void {
-        since = Time.now().value();
-        var h = auth();
-        if (body != null) {
-            h.put("Content-Type", Communications.REQUEST_CONTENT_TYPE_JSON);
-        } else {
-            h.put("Accept", "application/json");
-        }
-        if (prefer != null) {
-            h.put("Prefer", prefer);
-        }
-        Communications.makeWebRequest(Site.URL + path, body,
-            { :method => how, :headers => h, :responseType => Communications.HTTP_RESPONSE_CONTENT_TYPE_JSON, :context => context },
-            method(:onAnswer));
+        post("/rest/v1/" + table + "?select=id", row, there ? "resolution=merge-duplicates,return=representation" : "return=representation", what, i);
     }
 
     // ---------- names ----------
@@ -655,9 +598,20 @@ class DirectRoll extends DirectBase {
 // What this process remembers between requests.
 (:background)
 module RollKept {
-    var synced = 0;                 // when the site last brought the list up to date for us
     var base = null as Dictionary?; // the list as last read from the site, with what was written since
     var again = false;              // names came: the list on the screen is worth asking for again
+
+    // The site makes and updates the teams' lists by a function of its own, which its page calls when it
+    // opens. When we last did ("rcs"): the site's own users do too, so not each time.
+    function old(seconds as Number) as Boolean {
+        var t = Application.Storage.getValue("rcs");
+        var age = t instanceof Number ? Time.now().value() - t : -1;
+        return age < 0 || age > seconds;
+    }
+
+    function sync() as Void {
+        Application.Storage.setValue("rcs", Time.now().value());
+    }
 }
 
 // The site's times: "2026-12-27T08:30:00+00:00" (UTC) there, seconds since 1970 here.

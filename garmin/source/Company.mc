@@ -2,8 +2,8 @@
 // פלוגתי"): each team, how many are here, and who is not. It only reads. Who gets this and who gets
 // their own team's list (Roll.mc): on().
 //
-// It is asked for only while it is on the screen, a team at a time, so that no answer is large and
-// each row shows as soon as it comes. The last one is kept in Storage ("rco"), and shown with its time.
+// It is asked for only while it is on the screen. The last one is kept in Storage ("rco"), and shown
+// with its time.
 import Toybox.Application;
 import Toybox.Communications;
 import Toybox.Graphics;
@@ -14,9 +14,10 @@ import Toybox.Time.Gregorian;
 import Toybox.WatchUi;
 
 module Company {
-    // A team. OUT: who is not here, [name, reason], those without a reason first. ALL is -1 until its
-    // people came. STARTED and ENDED: its count's times on the site, or 0.
-    enum { ID, NAME, HERE, ALL, STARTED, ENDED, OUT }
+    // A team. LIST: its people, [name, reason, here (1 or 0)]: who is missing first, those without a
+    // reason before the others. ALL is -1 until they came. STARTED and ENDED: its count's times on the
+    // site, or 0. LEAD: its commander's name, as the site writes it over the team's list.
+    enum { ID, NAME, HERE, ALL, STARTED, ENDED, LIST, LEAD }
 
     const OPEN = 60;        // seconds between fetches while it is on the screen
     const STUCK = 60;
@@ -27,12 +28,16 @@ module Company {
     var menu = null as CompanyMenu?;
     var page = null as TeamMenu?;
     var busy = false;
+    var quiet = false;      // what is still asked for is not worth showing as a refresh
+    var split = false;      // the whole company in one answer is too much for this watch
+    var led = "";           // the day the commanders' names came
 
     var _call = null as CompanyCall?;
     var _next = 0;
     var _fails = 0;
     var _code = 0;
     var _day = "";          // when the teams' names came
+    var _asked = 0;         // when the commanders were last asked for
     var _loaded = false;
 
     function user() as Dictionary? {
@@ -78,10 +83,11 @@ module Company {
         _loaded = true;
         var s = Application.Storage.getValue("rco");
         var u = user();
-        if (s instanceof Dictionary && u != null && (s.get("of") as Object).equals(u.get("co"))) {
+        if (s instanceof Dictionary && u != null && s.get("l") != null && (s.get("of") as Object).equals(u.get("co"))) {
             teams = s.get("c") as Array<Array>;
             at = s.get("t") as Number;
             _day = s.get("d") as String;
+            led = s.get("l") as String;
         }
     }
 
@@ -92,6 +98,8 @@ module Company {
         teams = null;
         at = 0;
         _day = "";
+        led = "";
+        _asked = 0;
         _loaded = false;
         _next = 0;
         _fails = 0;
@@ -106,6 +114,7 @@ module Company {
         }
         _call = null;
         busy = false;
+        quiet = false;
     }
 
     // Every few seconds while the app is open, from MainView, and by RollMenus.show().
@@ -143,14 +152,13 @@ module Company {
             }
             var t = team(id) as Array?;
             if (t == null) {
-                t = [id, "", 0, -1, 0, 0, []];
+                t = [id, "", 0, -1, 0, 0, [], ""];
             }
             t[NAME] = "צוות " + text(rows[i].get("name"));
             out.add(t);
         }
         teams = out;
         _day = Store.today();
-        changed();
     }
 
     function team(id) as Array? {
@@ -167,19 +175,78 @@ module Company {
         var here = 0;
         var bare = [] as Array<Array>;
         var why = [] as Array<Array>;
+        var ok = [] as Array<Array>;
+        var all = 0;
         for (var i = 0; i < rows.size(); i++) {
             var r = rows[i];
-            if (r.get("is_present") == true) {
-                here++;
-            } else if (bare.size() + why.size() < MOST) {
-                var w = text(r.get("absence_reason"));
-                (w.length() > 0 ? why : bare).add([text(r.get("full_name")), w]);
+            if (!(t[ID] as Object).equals(r.get("team"))) {
+                continue;
             }
+            all++;
+            var on = r.get("is_present") == true;
+            var w = on ? "" : text(r.get("absence_reason"));
+            here += on ? 1 : 0;
+            (on ? ok : (w.length() > 0 ? why : bare)).add([text(r.get("full_name")), w, on ? 1 : 0]);
         }
         t[HERE] = here;
-        t[ALL] = rows.size();
-        t[OUT] = bare.addAll(why);
+        t[ALL] = all;
+        t[LIST] = (bare.addAll(why) as Array).addAll(ok).slice(0, MOST);
+    }
+
+    function counts(rows as Array<Dictionary>) as Void {
+        for (var i = 0; i < (teams as Array).size(); i++) {
+            var t = (teams as Array<Array>)[i];
+            t[STARTED] = 0;
+            t[ENDED] = 0;
+            for (var j = 0; j < rows.size(); j++) {
+                if ((t[ID] as Object).equals(rows[j].get("team"))) {
+                    t[STARTED] = Times.seconds(rows[j].get("count_started_at"));
+                    t[ENDED] = Times.seconds(rows[j].get("count_finished_at"));
+                }
+            }
+        }
+    }
+
+    // Is anyone missing with no reason given? They are first in the list.
+    function unexplained(t as Array) as Boolean {
+        var l = t[LIST] as Array<Array>;
+        return l.size() > 0 && l[0][2] == 0 && (l[0][1] as String).length() == 0;
+    }
+
+    // Is it time to ask for the commanders' names? If that failed, not again right away.
+    function leaderless() as Boolean {
+        if (Store.today().equals(led) || Roll.now() - _asked < 600) {
+            return false;
+        }
+        _asked = Roll.now();
+        return true;
+    }
+
+    // The teams and who is missing came.
+    function came() as Void {
+        quiet = true;
+        at = Roll.now();
         changed();
+    }
+
+    // The teams' commanders, from the site's users. How many teams still have none.
+    function leaders(users as Array) as Number {
+        var none = 0;
+        for (var i = 0; teams != null && i < (teams as Array).size(); i++) {
+            var t = (teams as Array<Array>)[i];
+            var names = "";
+            for (var j = 0; j < users.size(); j++) {
+                var u = users[j];
+                if (u instanceof Dictionary && "platoon_commander".equals(u.get("position")) && (t[ID] as Object).equals(u.get("team"))) {
+                    var n = text(u.get("display_name"));
+                    names += (names.length() > 0 && n.length() > 0 ? " · " : "") + n;
+                }
+            }
+            t[LEAD] = names;
+            none += names.length() == 0 ? 1 : 0;
+        }
+        changed();
+        return none;
     }
 
     function text(v) as String {
@@ -194,11 +261,10 @@ module Company {
         if (code == 200) {
             _fails = 0;
             _next = 0;
-            at = Roll.now();
             var u = user();
             if (u != null) {
                 try {
-                    Application.Storage.setValue("rco", { "of" => u.get("co"), "t" => at, "d" => _day, "c" => teams } as Dictionary<String, Application.PropertyValueType>);
+                    Application.Storage.setValue("rco", { "of" => u.get("co"), "t" => at, "d" => _day, "l" => led, "c" => teams } as Dictionary<String, Application.PropertyValueType>);
                 } catch (e) {
                     Application.Storage.deleteValue("rco");     // too large to keep: it is only shown
                 }
@@ -241,7 +307,7 @@ module Company {
         var old = at > 0 ? when(at) : null;
         if (!Store.linked()) {
             return "צריך להתחבר בטלפון";
-        } else if (busy) {
+        } else if (busy && !quiet) {
             return "מרענן…";
         } else if (!Store.online()) {
             return old != null ? "בלי טלפון · " + old : "צריך טלפון";
@@ -276,16 +342,14 @@ module Company {
     }
 }
 
-// One fetch: the teams' names (once a day), then each team's people and the counts' times, a few
-// requests at once.
+// One fetch: the counts' times and everyone in the lists, two requests, and once a day the teams' names.
+// After that, and once a day, the commanders' names: without them the rest still shows.
 class CompanyCall extends DirectBase {
-    private enum { TEAMS, COUNTS, PEOPLE, SYNC }
+    private enum { TEAMS, COUNTS, PEOPLE, SYNC, LEADERS, ROSTER }
 
     private var _known as Boolean;      // the teams' names
-    private var _todo as Array<Array> = [];
-    private var _out = 0;
-    private var _lanes = 3;
-    private var _run = 0;               // an answer to an earlier run is not for this one
+    private var _counts = null;         // answers that wait for the names
+    private var _rows = null;
     private var _synced = false;
 
     function initialize(known as Boolean) {
@@ -302,131 +366,125 @@ class CompanyCall extends DirectBase {
             return;
         }
         _company = u.get("co") as String;
-        _run++;
-        _out = 0;
-        _todo = [[_known ? COUNTS : TEAMS, null]] as Array<Array>;
-        if (_known) {
-            all();
+        var todo = [[COUNTS, null]] as Array<Array>;
+        if (!_known) {
+            todo.add([TEAMS, null]);
         }
-        pump();
+        if (!Company.split) {
+            todo.add([PEOPLE, null]);
+        } else if (_known) {
+            byTeam(todo);
+        }
+        begin(todo);
     }
 
     function failed(why as Number or String) as Void {
+        stop();
         if (!dead) {
             Company.ended(why instanceof Number ? why : (Login.linked() ? 0 : 401));
         }
     }
 
-    private function all() as Void {
+    private function byTeam(todo as Array<Array>) as Void {
         var t = Company.teams as Array<Array>;
         for (var i = 0; i < t.size(); i++) {
-            _todo.add([PEOPLE, t[i][Company.ID]]);
+            todo.add([PEOPLE, t[i][Company.ID]]);
         }
     }
 
-    private function pump() as Void {
-        while (_out < _lanes && _todo.size() > 0) {
-            var it = _todo[0];
-            _todo = _todo.slice(1, null);
-            _out++;
-            send(it[0] as Number, it[1]);
+    protected function next() as Void {
+        if (!_synced && Company.sum()[1] == 0 && (Company.teams as Array).size() > 0 && RollKept.old(60)) {
+            _synced = true;             // the site makes the lists the first time
+            begin([[SYNC, null]] as Array<Array>);
+        } else if (!Company.quiet) {
+            Company.came();
+            if (Company.leaderless()) {
+                begin([[LEADERS, null]] as Array<Array>);
+            } else {
+                next();
+            }
+        } else {
+            Company.ended(200);
         }
-        if (_out > 0) {
-            return;
-        }
-        // The site makes and updates the lists when its page opens, by this function.
-        if (!_synced && Company.sum()[1] == 0 && (Company.teams as Array).size() > 0 && Time.now().value() - RollKept.synced > 60) {
-            _synced = true;
-            _todo = [[SYNC, null]] as Array<Array>;
-            pump();
-            return;
-        }
-        Company.ended(200);
     }
 
-    private function send(what as Number, id) as Void {
+    protected function send(what as Number, x) as Void {
         var co = "company_id=eq." + _company;
         if (what == TEAMS) {
-            ask("team?select=id,name,sort_order&" + co + "&order=sort_order.asc&limit=30", what, id);
+            get("team?select=id,name,sort_order&" + co + "&order=sort_order.asc&limit=30", false, what, x);
         } else if (what == COUNTS) {
-            ask("roll_call_setting?select=team,count_started_at,count_finished_at&" + co + "&limit=50", what, id);
+            get("roll_call_setting?select=team,count_started_at,count_finished_at&" + co + "&limit=50", false, what, x);
         } else if (what == PEOPLE) {
-            ask("roll_call_member?select=full_name,is_present,absence_reason&" + co + "&team=eq." + Communications.encodeURL(id.toString()) + "&order=sort_order.asc&limit=100", what, id);
+            get("roll_call_member?select=team,full_name,is_present,absence_reason&" + co + (x != null ? "&team=eq." + Communications.encodeURL(x.toString()) : "") +
+                "&order=sort_order.asc&limit=500", false, what, x);
+        } else if (what == LEADERS) {
+            get("users?select=team,position,display_name&" + co + "&position=eq.platoon_commander&limit=50", false, what, x);
+        } else if (what == ROSTER) {
+            post("/functions/v1/getRoster", { "company_id" => _company }, null, what, x);
         } else {
-            RollKept.synced = Time.now().value();
-            request(Communications.HTTP_REQUEST_METHOD_POST, "rpc/sync_roll_call_members", { "p_company_id" => _company }, what, id);
+            RollKept.sync();
+            post("/rest/v1/rpc/sync_roll_call_members", { "p_company_id" => _company }, null, what, x);
         }
     }
 
-    private function ask(path as String, what as Number, id) as Void {
-        request(Communications.HTTP_REQUEST_METHOD_GET, path, null, what, id);
-    }
-
-    private function request(how as Communications.HttpRequestMethod, path as String, body as Dictionary?, what as Number, id) as Void {
-        since = Time.now().value();
-        var h = auth();
-        if (body != null) {
-            h.put("Content-Type", Communications.REQUEST_CONTENT_TYPE_JSON);
-        } else {
-            h.put("Accept", "application/json");
-        }
-        Communications.makeWebRequest(Site.URL + "/rest/v1/" + path, body,
-            { :method => how, :headers => h, :responseType => Communications.HTTP_RESPONSE_CONTENT_TYPE_JSON, :context => [_run, what, id] },
-            method(:onAnswer));
-    }
-
-    function onAnswer(code as Number, data as Dictionary or String or ByteArray or PersistedContent.Iterator or Null, context as Object) as Void {
-        var c = context as Array;
-        if (dead || c[0] != _run) {
-            return;
-        }
-        since = Time.now().value();
-        _out--;
-        if (code == Communications.BLE_QUEUE_FULL && _out > 0) {
-            _lanes = _out;          // too many at once for this phone: wait for the others
-            _todo = ([[c[1], c[2]]] as Array<Array>).addAll(_todo) as Array<Array>;
-            return;
-        }
-        if (refusedToken(code)) {
-            _run++;
-            return;                 // ready() starts over
-        }
-        if (c[1] == SYNC) {
-            all();                  // whatever it answered
-            pump();
-            return;
-        }
+    protected function took(what as Number, x, code as Number, data) as Boolean {
         var any = data as Object?;
-        if (code != 200 || !(any instanceof Array)) {
-            _run++;
+        if (what == SYNC) {
+            ready();                    // whatever it answered
+            return false;
+        } else if (what == LEADERS || what == ROSTER) {
+            // The table may show only my own row. Then the site's own function, which has everyone.
+            var users = any instanceof Dictionary ? any.get("users") : any;
+            var got = code == 200 && users instanceof Array;
+            if ((!got || Company.leaders(users as Array) > 0) && what == LEADERS) {
+                _todo.add([ROSTER, null]);
+            } else if (got) {
+                Company.led = Store.today();
+            }
+            return true;
+        } else if (what == PEOPLE && x == null && (code == Communications.NETWORK_RESPONSE_TOO_LARGE || code == Communications.NETWORK_RESPONSE_OUT_OF_MEMORY
+            || code == Communications.INVALID_HTTP_BODY_IN_NETWORK_RESPONSE)) {
+            // Too much for this watch at once: from now on, a team at a time.
+            Company.split = true;
+            if (_known) {
+                byTeam(_todo);
+            }
+            return true;
+        } else if (code != 200 || !(any instanceof Array)) {
             failed(code == 200 ? -400 : code);
-            return;
+            return false;
         }
         var rows = any as Array<Dictionary>;
-        if (c[1] == TEAMS) {
+        if (what == TEAMS) {
             Company.named(rows);
-            _todo.add([COUNTS, null]);
-            all();
-        } else if (c[1] == PEOPLE) {
-            var t = Company.team(c[2]);
+            _known = true;
+            if (Company.split) {
+                byTeam(_todo);
+            }
+        } else if (what == COUNTS) {
+            _counts = rows;
+        } else if (x != null) {
+            var t = Company.team(x);
             if (t != null) {
                 Company.people(t, rows);
             }
         } else {
-            for (var i = 0; i < (Company.teams as Array).size(); i++) {
-                var t = (Company.teams as Array<Array>)[i];
-                t[Company.STARTED] = 0;
-                t[Company.ENDED] = 0;
-                for (var j = 0; j < rows.size(); j++) {
-                    if ((t[Company.ID] as Object).equals(rows[j].get("team"))) {
-                        t[Company.STARTED] = Times.seconds(rows[j].get("count_started_at"));
-                        t[Company.ENDED] = Times.seconds(rows[j].get("count_finished_at"));
-                    }
+            _rows = rows;
+        }
+        if (_known) {
+            if (_counts != null) {
+                Company.counts(_counts as Array<Dictionary>);
+                _counts = null;
+            }
+            if (_rows != null) {
+                for (var i = 0; i < (Company.teams as Array).size(); i++) {
+                    Company.people((Company.teams as Array<Array>)[i], _rows as Array<Dictionary>);
                 }
+                _rows = null;
             }
             Company.changed();
         }
-        pump();
+        return true;
     }
 }
 
@@ -506,8 +564,9 @@ class CompanyEmpty extends WatchUi.CustomMenuItem {
     }
 }
 
-// "צוות 3 · 18/20", and under it who is missing. In the circle, how many: orange once the team is
-// done counting, blue while it still counts.
+// "צוות 3 · 18/20", and under it the team's commander, as on the site. The circle: how many are
+// missing, red if any of them has no reason, else orange; green with a tick when nobody is; empty when the
+// team was not counted yet.
 class TeamItem extends WatchUi.CustomMenuItem {
     private var _team;
     private var _of = null;         // what the lines below were made from
@@ -525,30 +584,20 @@ class TeamItem extends WatchUi.CustomMenuItem {
             return;
         }
         var w = RollDraw.room(dc);
-        var out = t[Company.OUT] as Array<Array>;
         var all = t[Company.ALL] as Number;
         var n = all - (t[Company.HERE] as Number);
         var idle = Company.idle(t);
-        var names = "";
-        if (all < 0) {
-            names = "טוען…";
-        } else if (idle) {
-            names = Company.state(t);
-        } else if (n == 0) {
-            names = "כולם נוכחים";
-        } else {
-            for (var i = 0; i < out.size() && i < 4; i++) {
-                names += (i > 0 ? ", " : "") + out[i][0];
-            }
-        }
+        var lead = t[Company.LEAD] as String;
+        var under = lead.length() > 0 ? lead : (all < 0 ? "טוען…" : Company.state(t));
         var top = t[Company.NAME] + (all < 0 ? "" : " · " + t[Company.HERE] + "/" + all);
-        if (!(top + names).equals(_of)) {
-            _of = top + names;
+        if (!(top + under).equals(_of)) {
+            _of = top + under;
             _top = Rtl.fit(dc, top, Ui.fs, w);
-            _line = Rtl.fit(dc, names, Ui.fs, w);
+            _line = Rtl.fit(dc, under, Ui.fs, w);
         }
-        var color = all < 0 || idle ? Graphics.COLOR_LT_GRAY : (n == 0 ? Ui.NOW : (t[Company.ENDED] != 0 ? Ui.WARN : Ui.ACCENT));
-        RollDraw.row(dc, _top, _line, color, n == 0 && all > 0, idle || n <= 0 ? 0 : n);
+        var mark = all < 0 || idle ? RollDraw.EMPTY : (n == 0 ? RollDraw.TICK : n);
+        RollDraw.row(dc, _top, _line, lead.length() > 0 ? Ui.ACCENT : Graphics.COLOR_LT_GRAY,
+            mark, mark == RollDraw.EMPTY ? Graphics.COLOR_LT_GRAY : (n == 0 ? Ui.NOW : (Company.unexplained(t) ? Ui.MISSING : Ui.WARN)));
     }
 }
 
@@ -579,7 +628,7 @@ class CompanyDelegate extends WatchUi.Menu2InputDelegate {
     }
 }
 
-// One team: who is missing, and why.
+// One team: who is missing with no reason (red), who has one (orange), then who is here (green).
 class TeamMenu extends WatchUi.CustomMenu {
     private var _team;
     private var _count = 0;
@@ -594,25 +643,22 @@ class TeamMenu extends WatchUi.CustomMenu {
         add();
     }
 
-    private function out() as Array<Array> {
+    private function list() as Array<Array> {
         var t = Company.team(_team);
-        return t != null ? t[Company.OUT] as Array<Array> : [] as Array<Array>;
+        return t != null ? t[Company.LIST] as Array<Array> : [] as Array<Array>;
     }
 
     private function add() as Void {
-        var all = out();
+        var all = list();
         _of = all.toString();
         for (var i = 0; i < all.size(); i++) {
-            addItem(new AbsentItem(all[i][0] as String, all[i][1] as String));
+            addItem(new PersonItem(all[i][0] as String, all[i][1] as String, all[i][2] == 1));
         }
-        if (all.size() == 0) {
-            addItem(new HebItem(:none, "כולם נוכחים", Ui.NOW, Ui.fs));
-        }
-        _count = all.size() > 0 ? all.size() : 1;
+        _count = all.size();
     }
 
     function fill() as Void {
-        if (out().toString().equals(_of)) {
+        if (list().toString().equals(_of)) {
             return;
         }
         for (var i = _count - 1; i >= 0; i--) {
@@ -634,20 +680,22 @@ class TeamTitle extends WatchUi.Drawable {
         var t = Company.team(_team);
         if (t != null) {
             RollDraw.title(dc, t[Company.NAME] + " · " + t[Company.HERE] + "/" + t[Company.ALL], t[Company.HERE] == t[Company.ALL] ? Ui.NOW : Graphics.COLOR_WHITE,
-                Company.state(t), Graphics.COLOR_LT_GRAY);
+                Company.state(t), Company.idle(t) ? Ui.WARN : Graphics.COLOR_LT_GRAY);
         }
     }
 }
 
-class AbsentItem extends WatchUi.CustomMenuItem {
+class PersonItem extends WatchUi.CustomMenuItem {
     private var _name as String;
     private var _why as String;
+    private var _here as Boolean;
     private var _fit = false;
 
-    function initialize(name as String, why as String) {
+    function initialize(name as String, why as String, here as Boolean) {
         CustomMenuItem.initialize(name, {});
         _name = name;
         _why = why;
+        _here = here;
     }
 
     function draw(dc as Dc) as Void {
@@ -657,7 +705,7 @@ class AbsentItem extends WatchUi.CustomMenuItem {
             _name = Rtl.fit(dc, _name, Ui.fs, w);
             _why = _why.length() > 0 ? Rtl.fit(dc, _why, Ui.fs, w) : "";
         }
-        RollDraw.row(dc, _name, _why, _why.length() > 0 ? Ui.WARN : Graphics.COLOR_LT_GRAY, false, 0);
+        RollDraw.row(dc, _name, _why, Ui.WARN, _here ? RollDraw.TICK : RollDraw.CROSS, _here ? Ui.NOW : (_why.length() > 0 ? Ui.WARN : Ui.MISSING));
     }
 }
 

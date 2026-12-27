@@ -51,9 +51,14 @@ monkeyc -f monkey.jungle -d fr265 -o bin/kakas.prg -y <key.der> -w     # and eac
   the second waits for the first (`Session.renew()`). A refused token is marked dead (`rtDead`) and never
   sent again: the watch asks for a new sign-in, and keeps a roll call that was not sent. A refresh with
   no answer is sent once more right away, inside Supabase's reuse window. `DirectBase` is what every
-  set of requests starts from. `keepMe()` keeps my role ("rme"): `ok` may count, `all` sees the company.
+  set of requests starts from, and it sends them: a subclass gives it a list (`begin()`), says what each one is
+  (`send()`), takes the answers in (`took()`) and goes on when all came (`next()`). Three are out at once in the
+  app, one in the background, which has little memory. `keepMe()` keeps my own row ("rme", good for an hour):
+  the company, team and arrays, and my role: `ok` may count, `all` sees the company.
 - `Direct.mc` builds the summary with the site's own queries and rules (`x-acting-company` header, the
-  company and course filters, the personal schedule in place of the others, repeats dropped).
+  company and course filters, the personal schedule in place of the others, repeats dropped). A fetch is 5
+  requests (4 in the background) and one more for active feedback forms; my own row is asked for once an hour and
+  the course's companies once a day, or when the user asks to refresh. Keep it so: each takes a second or more.
 - `DirectRoll.mc` writes the roll call by the rules of the site's page: the first mark starts the count, an
   ended one is cleared after `auto_clear_minutes`, marks older than a newer count are dropped, and an
   ended count is logged once. The watch has no PATCH, and the Forerunner 265 sends one JSON object in a
@@ -62,7 +67,8 @@ monkeyc -f monkey.jungle -d fr265 -o bin/kakas.prg -y <key.der> -w     # and eac
   again (`RollKept.base`; any failure drops it; not reasons, whose row carries `is_present`), and
   answers the screen before the statistics (`roll_call_mark_log`) go out.
 - PostgREST checks column names before RLS: a GET with the public key answers 42703 for a column that
-  does not exist, and 42501 (no permission) if all do. One wrong name fails the whole request.
+  does not exist, and 42501 (no permission) if all do. One wrong name fails the whole request. `users` has
+  `display_name` but no `full_name`; `roll_call_member` has `full_name`.
 
 The summary's keys (short, since watch memory is small): `day`, `upd` (`HH:MM`), `ev` / `ev2` (today's and
 tomorrow's events, `[start, end, title, location, kind]`), `inq` (unread inquiries), `lt` / `ltl` (logistics
@@ -73,8 +79,8 @@ general. Never fetch `mashov.items`: it is large and nested, and the watch could
 
 ## Code map (`garmin/source`)
 
-- `Roll.mc`: the team's roll call, by a swipe to the right on the home screen and in the menu, for who may
-  count on the site. Everyone else gets no menu item, no setting, and the swipe stays the watch's BACK.
+- `Roll.mc`: the team's roll call, by a swipe to the right on the home screen (in the menu only without a
+  touchscreen), for who may count on the site. Everyone else gets no menu item, no setting, and the swipe stays the watch's BACK.
   Counting never waits for the phone. In Storage: `rc` the site's last list, `rcq` the changes not sent yet
   (by person, with times), `rca` an answer the background got, for the app to take in. The app sends from
   `Roll.tick()`, or `Roll.soon()` right after a tap; closed, the background does (`RollSend.mc`), with a run
@@ -84,10 +90,13 @@ general. Never fetch `mashov.items`: it is large and nested, and the watch could
   from under the finger. `early()`: a tap in the first 0.7 seconds of a screen is dropped. Without it a double
   tap on a name also wrote the first reason for them, and one on "mark all" confirmed itself. A new screen
   here must call `turned()`.
-- `Company.mc`: the whole company's roll call, read only, as the site's own summary: each team, how many are
-  here, who is missing and why. `Company.on()` picks between it and the team's list: by the role (`samap`,
+- `Company.mc`: the whole company's roll call, read only, as the site's own summary: each team, its commander, how
+  many are here, who is missing and why. A team is red only if someone is missing with no reason given, and orange
+  if everyone missing has one (`unexplained()`). `Company.on()` picks between it and the team's list: by the role (`samap`,
   `samsap`, or no team of one's own), unless changed in the settings (`sRoll`, which holds the role it was
-  changed in, so a new role starts over). Fetched only while open, a team in each request.
+  changed in, so a new role starts over). Fetched only while open, everyone in one request
+  (`split`: a team in each, once a watch could not take it whole). The commanders' names come once a day: the `users`
+  table may show only one's own row, and then the site's `getRoster` function has them.
 - `KakasApp.mc`: the app, glance and background entry points. The background fetches a lite summary,
   then runs `Alerts`.
 - `Alerts.mc` (background scope: the glance has no memory for the day's events): alerts before
@@ -95,8 +104,8 @@ general. Never fetch `mashov.items`: it is large and nested, and the watch could
   next background run: just before the next alert, else in 15 minutes, never sooner than 5 minutes
   after the last run (the system throws otherwise). With alerts and the brief both off, it is the
   plain 15-minute `Duration` as before. How often to fetch is a setting (`sEvery`: 15, 30, 60 or
-  180 minutes, 0 for only by hand; `Store.every()`). At 15 every run fetches; above it
-  `untilFetch()` counts from the last saved fetch (`got`), and a run for an alert does not fetch. At
+  180 minutes, 0 for only by hand; `Store.every()`). `untilFetch()` counts from the last
+  saved fetch (`got`), so a run for an alert, or soon after the app fetched, does not fetch. At
   0 nothing but `MainView.refresh()` fetches, not even opening the app, and with no alert left
   today no run is set. It reads the day's events from `evs`, not
   the full summary, and its text has no Hebrew, since the wake prompt is built-in UI. The settings
@@ -181,7 +190,8 @@ Shapes are smooth only after `Ui.smooth(dc)`, which every draw must call.
 Requests go through the phone, which comes and goes. The screens always draw what is saved, and
 `MainView.tick()` (every 3 seconds) does the rest: it gives up on a request with no answer after 60
 seconds (`STUCK`), tries a failed one again after 15, 30, 60... seconds up to 5 minutes, fetches again
-after 5 minutes (`FRESH`; longer if set, never in manual mode), and right away when the phone is back. No
+after 5 minutes (`FRESH`; longer if set, never in manual mode; it counts from the last full fetch, `full`, also when
+the app is opened again), and right away when the phone is back if the last one failed. No
 request is sent without a phone (`Store.online()`), in the background either. A fetch the user did not
 ask for fails quietly. `Ui.version` goes up only when a summary has news (`same()`), so an open message
 stays open.

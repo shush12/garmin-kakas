@@ -1,10 +1,11 @@
 // Where the summary comes from: the watch reads kakas.org's Supabase itself, with its own login
 // (Login.mc), with the site's own queries and rules. Read-only.
 //
-// Requests, in order (the background's lite fetch skips those marked full):
+// Requests (the background's lite fetch skips those marked full):
 //   [token refresh, about once an hour]
-//   profile and my arrays                     users (+ course_array_member)
-//   my course's companies (full, then kept)   company            -> scope below
+//   [my own row, once an hour]                users (+ course_array_member)
+//   [my course's companies, once a day]       company            -> scope below
+// then, three at a time in the app, and one at a time in the background, which has little memory:
 //   schedules                                 company (+ daily_schedule, team_schedule, personal_schedule)
 //   [array schedules, if I am in an array]    array_schedule
 //   deadlines and logistics                   company (+ task_deadline, logistics_task_assignment)
@@ -12,7 +13,6 @@
 //   polls                                     poll
 //   messages (full)                           message
 //   [feedback progress (full)]                rpc/my_mashov_progress
-//   [may I count my team? (full, once an hour)] users
 import Toybox.Application;
 import Toybox.Communications;
 import Toybox.Lang;
@@ -25,80 +25,169 @@ import Toybox.Time.Gregorian;
 class Direct extends DirectBase {
     private const SCAN = 600;            // characters of a message's HTML read, at most
 
+    private const ROW = 3600;           // seconds my own row is good for
+
+    private enum { ME, COMPANIES, SCHEDULES, ARRAYS, TASKS, LISTS, POLLS, MESSAGES, PROGRESS }
+
     private var _done as Method;         // method(err as String?) as Void
     private var _lite as Boolean;        // the background's: today only, fewer lists
+    private var _all as Boolean;         // the user asked: what is kept is asked again too
     private var _uid = "";
     private var _team = null;
     private var _arrays as Array<String> = [] as Array<String>;
-    private var _scope = "";             // PostgREST `or` for rows shared with me (sharedScope)
-    private var _sched = null;           // the schedules response, until array schedules join it
-    private var _out = {} as Dictionary;
+    private var _scope = "";             // PostgREST `or` for rows shared with me
+    private var _sched = null;           // the schedules, and my arrays', until both came
+    private var _more = null;
+    private var _sum = {} as Dictionary;
     private var _mashov as Array<Array> = [] as Array<Array>;  // active feedback forms, [id, title]
 
-    function initialize(lite as Boolean, done as Method) {
+    function initialize(lite as Boolean, all as Boolean, done as Method) {
         DirectBase.initialize();
         _lite = lite;
+        _all = all;
         _done = done;
+        _lanes = lite ? 1 : 3;
     }
 
     function ready() as Void {
         if (dead) {
             return;
         }
-        profile();
+        _uid = uid();
+        _sched = null;
+        _more = null;
+        _sum = {};
+        var kept = Application.Storage.getValue("rme");
+        if (!_all && kept instanceof Dictionary && kept.get("ar") != null) {
+            var age = Time.now().value() - (kept.get("t") as Number);
+            if (age >= 0 && age < ROW) {
+                known(kept);
+                return;
+            }
+        }
+        begin([[ME, null]] as Array<Array>);
     }
 
     function failed(why as Number or String) as Void {
+        stop();
         finish(why instanceof String ? why : netError(why));
+    }
+
+    protected function next() as Void {
+        finish(null);
+    }
+
+    protected function send(what as Number, x) as Void {
+        if (what == ME) {
+            askMe(what);
+        } else if (what == COMPANIES) {
+            get("company?select=id,course_id,variant", false, what, null);
+        } else if (what == SCHEDULES) {
+            askSchedules();
+        } else if (what == ARRAYS) {
+            var ids = "";
+            for (var i = 0; i < _arrays.size(); i++) {
+                ids += (i > 0 ? "," : "") + _arrays[i];
+            }
+            get("array_schedule?select=date,events&array_id=in.(" + ids + ")&date=gte." + Store.today() + "&date=lte." + (_lite ? Store.today() : day(1)),
+                false, what, null);
+        } else if (what == TASKS) {
+            get("company?select=task_deadline(id,title,due_date,team,task_status(status)),logistics_task_assignment(status,logistics_task(title,task_date,time_start,due_date))" +
+                "&id=eq." + _company +
+                "&task_deadline.due_date=gte." + day(-7) + "&task_deadline.order=due_date.asc&task_deadline.limit=50&task_deadline.task_status.user_id=eq." + _uid +
+                "&logistics_task_assignment.status=eq.pending&logistics_task_assignment.limit=100",
+                true, what, null);
+        } else if (what == LISTS) {
+            askLists();
+        } else if (what == POLLS) {
+            get("poll?select=id,title,poll_vote(id)&or=" + _scope + "&is_completed=eq.false&poll_vote.voter_id=eq." + _uid +
+                "&order=created_at.desc&limit=30", false, what, null);
+        } else if (what == MESSAGES) {
+            get("message?select=title,content&or=" + _scope + "&or=(expires_at.is.null,expires_at.gt." + isoNow() + ")" +
+                "&is_hidden=eq.false&order=created_at.desc&limit=5", false, what, null);
+        } else {
+            var ids = [];
+            for (var i = 0; i < _mashov.size(); i++) {
+                ids.add(_mashov[i][0]);
+            }
+            post("/rest/v1/rpc/my_mashov_progress", { "p_mashov_ids" => ids }, null, what, null);
+        }
+    }
+
+    protected function took(what as Number, x, code as Number, data) as Boolean {
+        var any = data as Object?;
+        if (what == PROGRESS) {
+            gotProgress(code, any);
+            return true;
+        }
+        var one = what == ME || what == SCHEDULES || what == TASKS || what == LISTS;
+        if (code != 200 || !(one ? any instanceof Dictionary : any instanceof Array)) {
+            _step = ["p", "c", "s", "a", "t", "l", "v", "m"][what];
+            failed(code == 200 ? -400 : code);
+            return false;
+        }
+        if (what == ME) {
+            known(keepMe(any as Dictionary));
+            return false;
+        } else if (what == COMPANIES) {
+            gotCompanies(any as Array);
+            return false;
+        } else if (what == SCHEDULES) {
+            _sched = any;
+            buildEvents();
+        } else if (what == ARRAYS) {
+            _more = any;
+            buildEvents();
+        } else if (what == TASKS) {
+            gotTasks(any as Dictionary);
+        } else if (what == LISTS) {
+            gotLists(any as Dictionary);
+        } else if (what == POLLS) {
+            gotPolls(any as Array);
+        } else {
+            gotMessages(any as Array);
+        }
+        return true;
     }
 
     // ---------- profile and scope ----------
 
-    private function profile() as Void {
-        _uid = uid();
-        _step = "p";
-        get("users?select=company_id,team,course_array_member(array_id)&id=eq." + _uid, true, method(:onProfile));
-    }
-
-    function onProfile(code as Number, data as Dictionary or String or ByteArray or PersistedContent.Iterator or Null) as Void {
-        if (!ok(code, data, false)) {
-            return;
-        }
-        var d = data as Dictionary;
-        if (!(d["company_id"] instanceof String)) {
+    private function known(user as Dictionary) as Void {
+        _company = user.get("co") as String;
+        if (_company.length() == 0) {
             finish("המשתמש לא משויך לפלוגה בקקסיה");
             return;
         }
-        _company = d["company_id"] as String;
-        _team = d["team"] instanceof String ? d["team"] : null;
-        _arrays = [] as Array<String>;
-        var am = d["course_array_member"];
-        if (am instanceof Array) {
-            for (var i = 0; i < am.size(); i++) {
-                var a = am[i];
-                if (a instanceof Dictionary && a["array_id"] instanceof String) {
-                    _arrays.add(a["array_id"] as String);
-                }
-            }
+        _team = (user.get("team") as String).length() > 0 ? user.get("team") : null;
+        _arrays = user.get("ar") as Array<String>;
+        if (user.get("ok") == 1) {
+            _sum.put("rc", 1);         // the roll call is offered
         }
-        // The course's companies change rarely: asked on full fetches, kept for the background's.
+        // The course's companies change rarely.
         var kept = Application.Storage.getValue("scope");
-        if (_lite && kept instanceof String && kept.find(_company) != null) {
+        if (kept instanceof String && kept.find(_company) != null && (_lite || (!_all && Store.today().equals(Application.Storage.getValue("scopeD"))))) {
             _scope = kept;
-            schedules();
-            return;
+            rest();
+        } else {
+            begin([[COMPANIES, null]] as Array<Array>);
         }
-        _step = "c";
-        get("company?select=id,course_id,variant", false, method(:onCompanies));
+    }
+
+    private function rest() as Void {
+        var todo = [[SCHEDULES, null]] as Array<Array>;
+        if (_arrays.size() > 0) {
+            todo.add([ARRAYS, null]);
+        }
+        todo.addAll([[TASKS, null], [LISTS, null], [POLLS, null]] as Array<Array>);
+        if (!_lite) {
+            todo.add([MESSAGES, null]);
+        }
+        begin(todo);
     }
 
     // What is shared with me: rows of my company, plus course-wide or array rows of the other
     // companies of my course (the site's rule for "my course").
-    function onCompanies(code as Number, data as Dictionary or String or ByteArray or PersistedContent.Iterator or Null) as Void {
-        if (!ok(code, data, true)) {
-            return;
-        }
-        var all = data as Object as Array;
+    private function gotCompanies(all as Array) as Void {
         var mine = null;
         for (var i = 0; i < all.size(); i++) {
             var c = all[i];
@@ -125,12 +214,13 @@ class Direct extends DirectBase {
         _scope = others.length() == 0 ? "(company_id.eq." + _company + ")" :
             "(company_id.eq." + _company + ",and(course_wide.eq.true,company_id.in.(" + others + ")),and(array_id.not.is.null,company_id.in.(" + others + ")))";
         Application.Storage.setValue("scope", _scope);
-        schedules();
+        Application.Storage.setValue("scopeD", Store.today());
+        rest();
     }
 
     // ---------- schedules ----------
 
-    private function schedules() as Void {
+    private function askSchedules() as Void {
         // The site's schedules in one request: the company's, my team's and my own.
         var last = _lite ? Store.today() : day(1);
         var tables = ["daily_schedule", "team_schedule", "personal_schedule"];
@@ -141,64 +231,30 @@ class Direct extends DirectBase {
             flt += "&" + tables[i] + ".date=gte." + Store.today() + "&" + tables[i] + ".date=lte." + last;
         }
         flt += "&team_schedule.team=eq." + (_team != null ? Communications.encodeURL(_team as String) : "none") + "&personal_schedule.user_id=eq." + _uid;
-        _step = "s";
-        get("company?select=" + sel + "&id=eq." + _company + flt, true, method(:onSchedule));
+        get("company?select=" + sel + "&id=eq." + _company + flt, true, SCHEDULES, null);
     }
 
-    function onSchedule(code as Number, data as Dictionary or String or ByteArray or PersistedContent.Iterator or Null) as Void {
-        if (!ok(code, data, false)) {
+    // Once the schedules came, and my arrays' if I am in any.
+    private function buildEvents() as Void {
+        if (_sched == null || (_more == null && _arrays.size() > 0)) {
             return;
         }
-        _sched = data;
-        if (_arrays.size() == 0) {
-            buildEvents([]);
-            return;
-        }
-        var ids = "";
-        for (var i = 0; i < _arrays.size(); i++) {
-            ids += (i > 0 ? "," : "") + _arrays[i];
-        }
-        _step = "a";
-        get("array_schedule?select=date,events&array_id=in.(" + ids + ")&date=gte." + Store.today() + "&date=lte." + (_lite ? Store.today() : day(1)),
-            false, method(:onArrays));
-    }
-
-    function onArrays(code as Number, data as Dictionary or String or ByteArray or PersistedContent.Iterator or Null) as Void {
-        if (!ok(code, data, true)) {
-            return;
-        }
-        buildEvents(data as Object as Array);
-    }
-
-    private function buildEvents(arrays as Array) as Void {
+        var arrays = _more != null ? _more as Array : [];
         var s = _sched as Dictionary;
-        _out.put("v", 1);
-        _out.put("day", Store.today());
-        _out.put("upd", hhmm(Store.nowMinutes()));
-        _out.put("ev", events(s, arrays, Store.today()));
+        _sum.put("v", 1);
+        _sum.put("day", Store.today());
+        _sum.put("upd", hhmm(Store.nowMinutes()));
+        _sum.put("ev", events(s, arrays, Store.today()));
         if (!_lite) {
-            _out.put("ev2", events(s, arrays, day(1)));
+            _sum.put("ev2", events(s, arrays, day(1)));
         }
         _sched = null;
-        tasks();
+        _more = null;
     }
 
     // ---------- deadlines and logistics ----------
 
-    private function tasks() as Void {
-        _step = "t";
-        get("company?select=task_deadline(id,title,due_date,team,task_status(status)),logistics_task_assignment(status,logistics_task(title,task_date,time_start,due_date))" +
-            "&id=eq." + _company +
-            "&task_deadline.due_date=gte." + day(-7) + "&task_deadline.order=due_date.asc&task_deadline.limit=50&task_deadline.task_status.user_id=eq." + _uid +
-            "&logistics_task_assignment.status=eq.pending&logistics_task_assignment.limit=100",
-            true, method(:onTasks));
-    }
-
-    function onTasks(code as Number, data as Dictionary or String or ByteArray or PersistedContent.Iterator or Null) as Void {
-        if (!ok(code, data, false)) {
-            return;
-        }
-        var d = data as Dictionary;
+    private function gotTasks(d as Dictionary) as Void {
         // Deadlines of my team (or of everyone) not marked done, by due date: [DD.MM, title].
         var dtl = [];
         var n = 0;
@@ -222,8 +278,8 @@ class Direct extends DirectBase {
                 }
             }
         }
-        _out.put("dt", n);
-        _out.put("dtl", dtl);
+        _sum.put("dt", n);
+        _sum.put("dtl", dtl);
 
         // Logistics: by date, [DD.MM, HH:MM, title].
         var lt = [] as Array;
@@ -245,14 +301,13 @@ class Direct extends DirectBase {
             var date = t[0] as String;
             ltl.add([t[1] == true ? date.substring(8, 10) + "." + date.substring(5, 7) : "", hhmm5(t[2]), line(t[3], 48)]);
         }
-        _out.put("lt", lt.size());
-        _out.put("ltl", ltl);
-        lists();
+        _sum.put("lt", lt.size());
+        _sum.put("ltl", ltl);
     }
 
     // ---------- inquiries, forms, feedback, polls, messages ----------
 
-    private function lists() as Void {
+    private function askLists() as Void {
         var sel = "inquiry(last_activity_at,last_activity_user_id,inquiry_read(last_read_at))";
         var flt = "&inquiry.inquiry_read.user_id=eq." + _uid + "&inquiry.order=last_activity_at.desc&inquiry.limit=200";
         if (!_lite) {
@@ -260,15 +315,10 @@ class Direct extends DirectBase {
             flt += "&form.form_response.user_id=eq." + _uid + "&form.order=created_at.desc&form.limit=100" +
                 "&mashov.is_active=eq.true&mashov.order=created_at.desc&mashov.limit=20";
         }
-        _step = "l";
-        get("company?select=" + sel + "&id=eq." + _company + flt, true, method(:onLists));
+        get("company?select=" + sel + "&id=eq." + _company + flt, true, LISTS, null);
     }
 
-    function onLists(code as Number, data as Dictionary or String or ByteArray or PersistedContent.Iterator or Null) as Void {
-        if (!ok(code, data, false)) {
-            return;
-        }
-        var d = data as Dictionary;
+    private function gotLists(d as Dictionary) as Void {
         // Inquiries with activity by someone else since I last read them.
         var unread = 0;
         var iq = d["inquiry"];
@@ -285,7 +335,7 @@ class Direct extends DirectBase {
                 }
             }
         }
-        _out.put("inq", unread);
+        _sum.put("inq", unread);
 
         if (!_lite) {
             // Forms I have not answered that are still open.
@@ -308,8 +358,8 @@ class Direct extends DirectBase {
                     }
                 }
             }
-            _out.put("fm", n);
-            _out.put("fml", fml);
+            _sum.put("fm", n);
+            _sum.put("fml", fml);
             // Active feedback forms; whether I finished each is asked last.
             _mashov = [] as Array<Array>;
             var mb = d["mashov"];
@@ -321,18 +371,17 @@ class Direct extends DirectBase {
                     }
                 }
             }
+            if (_mashov.size() > 0) {
+                _todo.add([PROGRESS, null]);
+            } else {
+                _sum.put("mb", 0);
+                _sum.put("mbl", []);
+            }
         }
-        _step = "v";
-        get("poll?select=id,title,poll_vote(id)&or=" + _scope + "&is_completed=eq.false&poll_vote.voter_id=eq." + _uid +
-            "&order=created_at.desc&limit=30", false, method(:onPolls));
     }
 
     // Polls shared with me that I have not voted in.
-    function onPolls(code as Number, data as Dictionary or String or ByteArray or PersistedContent.Iterator or Null) as Void {
-        if (!ok(code, data, true)) {
-            return;
-        }
-        var ps = data as Object as Array;
+    private function gotPolls(ps as Array) as Void {
         var pll = [];
         var n = 0;
         for (var i = 0; i < ps.size(); i++) {
@@ -344,22 +393,13 @@ class Direct extends DirectBase {
                 }
             }
         }
-        _out.put("pl", n);
-        if (_lite) {
-            finish(null);
-            return;
+        _sum.put("pl", n);
+        if (!_lite) {
+            _sum.put("pll", pll);
         }
-        _out.put("pll", pll);
-        _step = "m";
-        get("message?select=title,content&or=" + _scope + "&or=(expires_at.is.null,expires_at.gt." + isoNow() + ")" +
-            "&is_hidden=eq.false&order=created_at.desc&limit=5", false, method(:onMessages));
     }
 
-    function onMessages(code as Number, data as Dictionary or String or ByteArray or PersistedContent.Iterator or Null) as Void {
-        if (!ok(code, data, true)) {
-            return;
-        }
-        var ms = data as Object as Array;
+    private function gotMessages(ms as Array) as Void {
         var msg = [];
         for (var i = 0; i < ms.size(); i++) {
             var m = ms[i];
@@ -367,30 +407,12 @@ class Direct extends DirectBase {
                 msg.add([line(m["title"], 60), line(m["content"], 160)]);
             }
         }
-        _out.put("msg", msg);
-        progress();
+        _sum.put("msg", msg);
     }
 
-    // The site's own check, a database function: [{mashov_id, complete}, ...].
-    private function progress() as Void {
-        if (_mashov.size() == 0) {
-            _out.put("mb", 0);
-            _out.put("mbl", []);
-            mayCount();
-            return;
-        }
-        var ids = [];
-        for (var i = 0; i < _mashov.size(); i++) {
-            var m = _mashov[i];
-            ids.add(m[0]);
-        }
-        _step = "f";
-        post("/rest/v1/rpc/my_mashov_progress", { "p_mashov_ids" => ids }, null, method(:onProgress));
-    }
-
-    // Feedback forms I have not finished. If this fails, the count is left out.
-    function onProgress(code as Number, data as Dictionary or String or ByteArray or PersistedContent.Iterator or Null) as Void {
-        var list = data as Object;
+    // Feedback forms I have not finished, by the site's own check: [{mashov_id, complete}, ...]. If it
+    // fails, the count is left out.
+    private function gotProgress(code as Number, list as Object?) as Void {
         if (code == 200 && list instanceof Array) {
             var done = {} as Dictionary;
             for (var i = 0; i < list.size(); i++) {
@@ -410,49 +432,12 @@ class Direct extends DirectBase {
                     }
                 }
             }
-            _out.put("mb", n);
-            _out.put("mbl", mbl);
+            _sum.put("mb", n);
+            _sum.put("mbl", mbl);
         } else {
             System.println("mashov progress: " + code);
         }
         _mashov = [] as Array<Array>;
-        mayCount();
-    }
-
-    // Whether the menu offers the roll call ("rc"). Asked last and by itself,
-    // so that a failure here costs nothing else.
-    private function mayCount() as Void {
-        var was = Application.Storage.getValue("rme");
-        if (was instanceof Dictionary && was.get("all") != null && _company.equals(was.get("co")) && (_team != null ? _team : "").equals(was.get("team"))
-            && Time.now().value() - (was.get("t") as Number) < 3600) {
-            offer(was);
-            return;
-        }
-        askMe(true, method(:onMe));
-    }
-
-    function onMe(code as Number, data as Dictionary or String or ByteArray or PersistedContent.Iterator or Null) as Void {
-        if (code == 200 && data instanceof Dictionary) {
-            offer(keepMe(data));
-        } else {
-            askMe(false, method(:onMeShort));
-        }
-    }
-
-    function onMeShort(code as Number, data as Dictionary or String or ByteArray or PersistedContent.Iterator or Null) as Void {
-        if (code == 200 && data instanceof Dictionary) {
-            offer(keepMe(data));
-            return;
-        }
-        System.println("me: " + code);
-        finish(null);
-    }
-
-    private function offer(user as Dictionary) as Void {
-        if (user.get("ok") == 1) {
-            _out.put("rc", 1);
-        }
-        finish(null);
     }
 
     // ---------- the summary's pieces ----------
@@ -728,13 +713,13 @@ class Direct extends DirectBase {
             return;
         }
         if (err == null) {
-            Store.save(_out, _lite);
+            Store.save(_sum, _lite);
         }
         System.println(Store.today() + " " + hhmm(Store.nowMinutes()) + " direct " + (_lite ? "lite " : "") + (err == null ? "ok" : "ERR " + err) +
-            " | ev " + Store.list(_out, "ev").size() + " ev2 " + Store.list(_out, "ev2").size() + " msg " + Store.list(_out, "msg").size() +
-            " pl " + Store.num(_out, "pl") + " fm " + Store.num(_out, "fm") + " mb " + Store.num(_out, "mb") + " inq " + Store.num(_out, "inq") +
-            " dt " + Store.num(_out, "dt") + " lt " + Store.num(_out, "lt"));
-        _out = {};
+            " | ev " + Store.list(_sum, "ev").size() + " ev2 " + Store.list(_sum, "ev2").size() + " msg " + Store.list(_sum, "msg").size() +
+            " pl " + Store.num(_sum, "pl") + " fm " + Store.num(_sum, "fm") + " mb " + Store.num(_sum, "mb") + " inq " + Store.num(_sum, "inq") +
+            " dt " + Store.num(_sum, "dt") + " lt " + Store.num(_sum, "lt"));
+        _sum = {};
         _done.invoke(err);
     }
 }

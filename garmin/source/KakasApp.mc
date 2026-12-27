@@ -82,7 +82,7 @@ class KakasService extends System.ServiceDelegate {
             Background.exit(null);
             return;
         }
-        _direct = new Direct(true, method(:onDirect));
+        _direct = new Direct(true, false, method(:onDirect));
         (_direct as Direct).start();
     }
 

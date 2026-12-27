@@ -21,6 +21,7 @@ module Ui {
     const ACCENT = 0x4FA3FF;
     const NOW = 0x5BD67A;
     const WARN = 0xFF8A65;
+    const MISSING = 0xFF4D4D;   // who is not here, in the company's roll call
 
     var fs = null;       // Hebrew fonts: small, large, extra large
     var fl = null;
@@ -152,6 +153,11 @@ class MainView extends WatchUi.View {
         View.initialize();
         Ui.load();
         _home = new Home();
+        // Opened again soon after it fetched: that is still fresh.
+        var last = Application.Storage.getValue("full");
+        if (last instanceof Number && Ui.live() && last <= Time.now().value()) {
+            _next = last + FRESH;
+        }
     }
 
     function onShow() as Void {
@@ -199,7 +205,7 @@ class MainView extends WatchUi.View {
             WatchUi.requestUpdate();
         }
         var online = Store.online();
-        if (online && !_online && (_fails > 0 || Store.every() == Store.REFRESH)) {
+        if (online && !_online && _fails > 0) {
             _next = 0;      // the phone is back
             _fails = 0;
         }
@@ -285,7 +291,7 @@ class MainView extends WatchUi.View {
             WatchUi.requestUpdate();
         }
         _was = Saved.summary();
-        _direct = new Direct(false, method(:onDirect));
+        _direct = new Direct(false, _asked, method(:onDirect));
         (_direct as Direct).start();
     }
 
@@ -711,10 +717,12 @@ module HebMenu {
 
     // From the home screen (depth 0) or a section (depth 1).
     function settings(view as MainView, depth as Number) as Void {
-        var items = Roll.offered() ? [[:roll, "ממ\"יה", null]] : [];
+        // With a touchscreen these two are a swipe on the home screen: to the right, and to the left.
+        var touch = System.getDeviceSettings().isTouchScreen;
+        var items = !touch && Roll.offered() ? [[:roll, "ממ\"יה", null]] : [];
         items.addAll([[:refresh, "רענון", null], [:style, "עיצוב המסך", null]]);
-        if (!System.getDeviceSettings().isTouchScreen) {
-            items.add([:timeline, "ציר זמן", null]);    // else a swipe to the left on the home screen
+        if (!touch) {
+            items.add([:timeline, "ציר זמן", null]);
         }
         items.addAll([[:prefs, "הגדרות", null], [:unpair, "ניתוק השעון", Ui.WARN]]);
         WatchUi.pushView(make("קקסיה", items),
