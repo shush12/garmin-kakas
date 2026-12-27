@@ -25,6 +25,8 @@ env:
 jobs:
   plan:
     name: What is new
+    # Only the repository the live app is released from: not in a copy of it.
+    if: github.repository == 'Doronn4/kakas-garmin'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
