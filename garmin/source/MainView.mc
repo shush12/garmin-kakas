@@ -145,6 +145,7 @@ class MainView extends WatchUi.View {
     private var _focus = 0;      // the part picked with the buttons
     private var _home as Home;
     private var _direct = null;  // the direct build's fetch (Direct.mc) while it runs
+    private var _was = null;     // the summary before it
     private var _clock = null;
     private var _menu = null;    // the schedule, while it is open: a new summary refills it
 
@@ -188,8 +189,14 @@ class MainView extends WatchUi.View {
             WatchUi.requestUpdate();
         }
         if (_busy) {
-            // The direct build has its own time limits, and must not be cut in a sign-in.
-            if (now - _since > STUCK && !Mode.DIRECT) {
+            if (Mode.DIRECT) {
+                // Many requests, so the time is each one's. They are not cancelled: one may
+                // bring a new login.
+                if (_direct != null && now - (_direct as Direct).since > 60) {
+                    (_direct as Direct).dead = true;
+                    onDirect("הקקסיה לא ענתה בזמן. נסו שוב.");
+                }
+            } else if (now - _since > STUCK) {
                 cancel();
                 failed(Communications.NETWORK_REQUEST_TIMED_OUT);
             }
@@ -294,6 +301,7 @@ class MainView extends WatchUi.View {
             WatchUi.requestUpdate();
         }
         if (Mode.DIRECT) {
+            _was = Saved.summary();
             _direct = new Direct(false, method(:onDirect));
             (_direct as Direct).start();
             return;
@@ -341,8 +349,13 @@ class MainView extends WatchUi.View {
         _busy = false;
         _direct = null;
         if (err == null) {
+            Store.drop();
             Alerts.scheduleNext();
-            succeeded(true);
+            succeeded(!same(Saved.summary(), _was));
+        } else if (!Store.linked()) {
+            _asked = false;         // the site ended the login
+            changed();
+            startPairing();
         } else {
             failed(err);
         }
@@ -412,7 +425,34 @@ class MainView extends WatchUi.View {
         return a == null ? b == null : (b != null && a.equals(b));
     }
 
+    // The direct build: a sign-in on the phone (SignIn.mc) in place of pairing. `note` says how it
+    // is going.
+    function signIn(note as String?) as Void {
+        _busy = false;
+        _asked = false;
+        _status = null;
+        _short = null;
+        _pair = { "note" => note };
+        WatchUi.requestUpdate();
+    }
+
+    function signedIn() as Void {
+        _pair = null;
+        _fails = 0;
+        Alerts.scheduleNext();
+        if (Attention has :vibrate) {
+            Attention.vibrate([new Attention.VibeProfile(60, 250)]);
+        }
+        refresh();
+    }
+
     function startPairing() as Void {
+        if (Mode.DIRECT) {
+            Roll.unsure();
+            signIn(null);
+            SignIn.send(false);
+            return;
+        }
         stopTimer();
         _pair = null;
         Roll.unsure();      // it may be paired with another account now
@@ -491,6 +531,15 @@ class MainView extends WatchUi.View {
     // Opens the pairing page on the phone, with the code filled in (through Garmin Connect,
     // which shows a notification there). A browser already signed in pairs in one tap.
     function sendLink() as Void {
+        if (Mode.DIRECT) {
+            if (Store.online()) {
+                signIn(null);
+                SignIn.send(true);
+            } else {
+                signIn("אין חיבור לטלפון.");
+            }
+            return;
+        }
         var code = _pair != null ? _pair.get("user_code") : null;
         if (code instanceof String) {
             Communications.openWebPage(Store.server() + "/w", { "pair" => code }, null);
@@ -501,7 +550,12 @@ class MainView extends WatchUi.View {
         var t = Store.token();
         Communications.cancelAllRequests();     // an answer to the old pairing must not be saved
         _busy = false;
-        if (t != null && Store.configured()) {
+        if (Mode.DIRECT) {
+            if (_direct != null) {
+                (_direct as Direct).dead = true;
+            }
+            SignIn.out();
+        } else if (t != null && Store.configured()) {
             Communications.makeWebRequest(
                 Store.server() + "/watch/unpair",
                 {},
@@ -645,6 +699,20 @@ class MainView extends WatchUi.View {
         dc.setColor(Ui.ACCENT, Graphics.COLOR_TRANSPARENT);
         dc.drawText(cx, k * 80 / 454, Ui.fl, Rtl.fit(dc, "חיבור לקקסיה", Ui.fl, k * 300 / 454), c);
         dc.setColor(Graphics.COLOR_WHITE, Graphics.COLOR_TRANSPARENT);
+        if (Mode.DIRECT) {
+            var text = ["נשלחה הודעה לטלפון.", "פותחים אותה ומתחברים", "עם חשבון Google", "של הקקסיה."];
+            for (var i = 0; i < text.size(); i++) {
+                dc.drawText(cx, k * (155 + i * 40) / 454, Ui.fs, Rtl.fit(dc, text[i], Ui.fs, k * 390 / 454), c);
+            }
+            var note = _pair.get("note");
+            if (note instanceof String) {
+                dc.setColor(Ui.WARN, Graphics.COLOR_TRANSPARENT);
+                dc.drawText(cx, k * 326 / 454, Ui.fs, Rtl.fit(dc, note, Ui.fs, k * 370 / 454), c);
+            }
+            dc.setColor(Ui.ACCENT, Graphics.COLOR_TRANSPARENT);
+            dc.drawText(cx, k * 376 / 454, Ui.fs, Rtl.fit(dc, "לחיצה: שליחה שוב", Ui.fs, k * 280 / 454), c);
+            return;
+        }
         dc.drawText(cx, k * 134 / 454, Ui.fs, Rtl.fit(dc, "נשלח קישור לטלפון.", Ui.fs, k * 340 / 454), c);
         dc.drawText(cx, k * 170 / 454, Ui.fs, Rtl.fit(dc, "פותחים אותו ומאשרים.", Ui.fs, k * 380 / 454), c);
         // The code on a dark card: the page shows it too, to check it is this watch.
@@ -758,10 +826,7 @@ module HebMenu {
     function settings(view as MainView, depth as Number) as Void {
         var items = Roll.offered() ? [[:roll, "ממ\"יה", null]] : [];
         items.addAll([[:refresh, "רענון", null], [:style, "עיצוב המסך", null],
-            [:timeline, "ציר זמן", null], [:prefs, "הגדרות", null]]);
-        if (!Mode.DIRECT) {     // the direct build has no pairing to undo: its login is built in
-            items.add([:unpair, "ניתוק השעון", Ui.WARN]);
-        }
+            [:timeline, "ציר זמן", null], [:prefs, "הגדרות", null], [:unpair, "ניתוק השעון", Ui.WARN]]);
         WatchUi.pushView(make("קקסיה", items),
             new KakasMenuDelegate(view, depth), WatchUi.SLIDE_UP);
     }

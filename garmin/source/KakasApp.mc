@@ -32,6 +32,9 @@ class KakasApp extends Application.AppBase {
         Alerts.renewGlance();   // by hand, opening the app does not fetch
         var view = new MainView();
         _view = view;
+        if (Mode.DIRECT) {
+            SignIn.listen(view);
+        }
         return [view, new MainDelegate(view)];
     }
 

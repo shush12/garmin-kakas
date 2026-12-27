@@ -42,6 +42,8 @@ module Roll {
     var _got = 0;           // when the list came
     var _main = null;
     var _in = null;         // gets the server's answers
+    var _direct = null;     // the direct build's request (DirectRoll.mc)
+    var _code = 0;          // the last answer's
 
     function now() as Number {
         return Time.now().value();
@@ -49,9 +51,6 @@ module Roll {
 
     // Is there a roll call for this user?
     function offered() as Boolean {
-        if (Mode.DIRECT) {
-            return false;
-        }
         var sum = Saved.summary();
         return (sum != null && sum.get("rc") != null) || Application.Storage.getValue("rc") != null;
     }
@@ -244,7 +243,7 @@ module Roll {
 
     // Every few seconds while the app is open, from MainView.
     function tick(main as MainView) as Void {
-        if (Mode.DIRECT || !Store.linked()) {
+        if (!Store.linked()) {
             return;
         }
         _main = main;
@@ -263,11 +262,15 @@ module Roll {
         }
         var t = now();
         if (_busy) {
-            if (t - _since <= STUCK) {
+            if (t - (Mode.DIRECT ? (_direct as DirectRoll).since : _since) <= STUCK) {
                 return;
             }
             _sent = null;       // a late answer is not for the next request
-            (_main as MainView).cancel();
+            if (Mode.DIRECT) {
+                (_direct as DirectRoll).dead = true;    // not all requests: one may bring a new login
+            } else {
+                (_main as MainView).cancel();
+            }
             _busy = false;
             failed();
         }
@@ -301,6 +304,12 @@ module Roll {
         if (_in == null) {
             _in = new RollAnswer();
         }
+        if (Mode.DIRECT) {
+            _direct = new DirectRoll(q, (_in as RollAnswer).method(:onDirect));
+            redraw();
+            (_direct as DirectRoll).start();
+            return;
+        }
         Communications.makeWebRequest(
             Store.server() + "/watch/rollcall",
             q,
@@ -332,9 +341,14 @@ module Roll {
 
     function answer(code as Number, data) as Void {
         var sent = _sent;
+        _code = code;
         _busy = false;
         _sent = null;
         if (sent == null || !Store.linked()) {
+            if (sent != null && Mode.DIRECT) {
+                (_main as MainView).refresh();      // the site ended the login: asks for a new one
+                redraw();
+            }
             return;
         }
         if (code == 200 && data instanceof Dictionary) {
@@ -459,6 +473,9 @@ module Roll {
         Application.Storage.deleteValue("rcq");
         Application.Storage.deleteValue("rca");
         Application.Storage.deleteValue("rcd");
+        if (_direct != null) {
+            (_direct as DirectRoll).dead = true;
+        }
         people = null;
         _q = null;
         _sent = null;
@@ -482,6 +499,10 @@ class RollAnswer {
     }
 
     function onAnswer(code as Number, data as Dictionary or String or ByteArray or PersistedContent.Iterator or Null) as Void {
+        Roll.answer(code, data);
+    }
+
+    function onDirect(code as Number, data as Dictionary?) as Void {
         Roll.answer(code, data);
     }
 }
@@ -576,7 +597,7 @@ class RollTitle extends WatchUi.Drawable {
         var n = Roll.here();
         dc.setColor(n == all.size() ? Ui.NOW : Graphics.COLOR_WHITE, Graphics.COLOR_TRANSPARENT);
         dc.drawText(w / 2, h * 40 / 100, Ui.fl, n + "/" + all.size(), just);
-        var note = Roll.waiting() ? (!Store.online() ? "יישלח כשיהיה טלפון" : (Roll.failing() ? "אין תשובה, ינסה שוב" : "שולח לאתר…")) : (Roll.ended != 0 ? "הספירה הסתיימה" : "מעודכן באתר");
+        var note = Roll.waiting() ? (!Store.linked() ? "צריך להתחבר בטלפון" : !Store.online() ? "יישלח כשיהיה טלפון" : (Roll.failing() ? (Roll._code >= 400 ? "האתר לא שמר (" + Roll._code + ")" : "אין תשובה, ינסה שוב") : "שולח לאתר…")) : (Roll.ended != 0 ? "הספירה הסתיימה" : "מעודכן באתר");
         dc.setColor(Roll.waiting() ? Ui.WARN : Graphics.COLOR_LT_GRAY, Graphics.COLOR_TRANSPARENT);
         dc.drawText(w / 2, h * 77 / 100, Ui.fs, Rtl.fit(dc, note, Ui.fs, w * 3 / 4), just);
     }

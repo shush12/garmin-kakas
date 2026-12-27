@@ -1,10 +1,6 @@
 // The direct build's data source: the watch reads kakas.org's Supabase itself, with its own login
-// (a refresh token compiled in by tools/direct.mjs, then rotated and kept in Storage), and builds
-// the summary that server/src/watch.ts buildSummary() sends, with the same queries and rules, so
+// (Login.mc), and builds the summary that server/src/watch.ts buildSummary() sends, with the same queries and rules, so
 // every screen works the same in both builds. Read-only. Keep the two in step.
-//
-// It is the one place a Supabase refresh happens outside the server's Account object: see
-// refresh() for how a single-use refresh token is kept from being used twice.
 //
 // Requests, in order (the background's lite fetch skips those marked full):
 //   [token refresh, about once an hour]
@@ -17,6 +13,7 @@
 //   polls                                     poll
 //   messages (full)                           message
 //   [feedback progress (full)]                rpc/my_mashov_progress
+//   [may I count my team? (full, once a day)] users
 import Toybox.Application;
 import Toybox.Communications;
 import Toybox.Lang;
@@ -26,178 +23,39 @@ import Toybox.Time;
 import Toybox.Time.Gregorian;
 
 (:background)
-class Direct {
-    private const LOCK_SECONDS = 90;     // how long a refresh in flight keeps others from starting one
+class Direct extends DirectBase {
     private const SCAN = 600;            // characters of a message's HTML read, at most
 
     private var _done as Method;         // method(err as String?) as Void
     private var _lite as Boolean;        // the background's: today only, fewer lists
-    private var _retried = false;        // a data call got 401 and the token was refreshed
-    private var _refreshRetried = false; // a refresh got no answer and was sent again
     private var _uid = "";
-    private var _company = "";
     private var _team = null;
     private var _arrays as Array<String> = [] as Array<String>;
     private var _scope = "";             // PostgREST `or` for rows shared with me (sharedScope)
     private var _sched = null;           // the schedules response, until array schedules join it
     private var _out = {} as Dictionary;
     private var _mashov as Array<Array> = [] as Array<Array>;  // active feedback forms, [id, title]
-    private var _step = "";              // the request on its way, for error messages
 
     function initialize(lite as Boolean, done as Method) {
+        DirectBase.initialize();
         _lite = lite;
         _done = done;
     }
 
-    function start() as Void {
-        // A simulator test build: a borrowed short-lived access token, so no real login is used up.
-        if (Mode.TEST_ACCESS.length() > 0) {
-            Application.Storage.setValue("access", Mode.TEST_ACCESS);
-            Application.Storage.setValue("accessExp", Time.now().value() + 3000);
-            Application.Storage.setValue("uid", Mode.TEST_UID);
-            profile();
-            return;
-        }
-        var exp = Application.Storage.getValue("accessExp");
-        if (Application.Storage.getValue("access") == null || !(exp instanceof Number) || Time.now().value() > exp - 120) {
-            refresh();
-        } else {
-            profile();
-        }
+    function ready() as Void {
+        profile();
     }
 
-    // ---------- login ----------
-
-    // The compiled-in token starts the chain once; after that the rotated one in Storage is used.
-    // A refused token is marked dead and never sent again: reusing a used refresh token can make
-    // Supabase end the whole session. Only a new build (a new seed) starts over.
-    private function refreshToken() as String? {
-        var seed = Mode.SEED;
-        if (seed.length() > 0 && !seed.equals(Application.Storage.getValue("seedUsed"))) {
-            Application.Storage.setValue("refresh", seed);
-            Application.Storage.setValue("seedUsed", seed);
-            Application.Storage.deleteValue("access");
-            Application.Storage.deleteValue("rtDead");
-            Application.Storage.deleteValue("rtLock");
-            Store.forget();                              // nothing from an earlier login
-            Application.Storage.deleteValue("scope");
-        }
-        if (Application.Storage.getValue("rtDead") == true) {
-            return null;
-        }
-        var t = Application.Storage.getValue("refresh");
-        return t instanceof String ? t : null;
-    }
-
-    // The background and the app are separate processes and may both want a new token: a lock in
-    // Storage lets only one refresh be in flight. The other one waits for the next run.
-    private function refresh() as Void {
-        var rt = refreshToken();
-        if (rt == null) {
-            finish(Application.Storage.getValue("rtDead") == true ? "נדרשת התחברות מחדש (tools/direct.mjs)" : "חסרה התחברות: בנו עם tools/direct.mjs");
-            return;
-        }
-        var lock = Application.Storage.getValue("rtLock");
-        var now = Time.now().value();
-        if (!_refreshRetried && lock instanceof Number && now - lock < LOCK_SECONDS) {
-            finish("מתחבר ברקע, נסו שוב עוד רגע");
-            return;
-        }
-        Application.Storage.setValue("rtLock", now);
-        _step = "r";
-        Communications.makeWebRequest(
-            Mode.URL + "/auth/v1/token?grant_type=refresh_token",
-            { "refresh_token" => rt },
-            {
-                :method => Communications.HTTP_REQUEST_METHOD_POST,
-                :headers => { "apikey" => Mode.ANON, "Content-Type" => Communications.REQUEST_CONTENT_TYPE_JSON },
-                :responseType => Communications.HTTP_RESPONSE_CONTENT_TYPE_JSON
-            },
-            method(:onRefresh)
-        );
-    }
-
-    function onRefresh(code as Number, data as Dictionary or String or ByteArray or PersistedContent.Iterator or Null) as Void {
-        if (code == 200 && data instanceof Dictionary && data["refresh_token"] instanceof String) {
-            // Keep the new token before anything else: the old one is used up now.
-            Application.Storage.setValue("refresh", data["refresh_token"] as String);
-            Application.Storage.setValue("access", data["access_token"] as String);
-            var ttl = data["expires_in"];
-            Application.Storage.setValue("accessExp", Time.now().value() + (ttl instanceof Number ? ttl : 3600));
-            var user = data["user"];
-            if (user instanceof Dictionary && user["id"] instanceof String) {
-                Application.Storage.setValue("uid", user["id"] as String);
-            }
-            Application.Storage.deleteValue("rtLock");
-            profile();
-        } else if (code == 400 || code == 401) {
-            Application.Storage.setValue("rtDead", true);
-            Application.Storage.deleteValue("rtLock");
-            finish("נדרשת התחברות מחדש (tools/direct.mjs)");
-        } else if (code <= 0 && !_refreshRetried) {
-            // No answer: Supabase may have rotated the token without us hearing. It accepts the
-            // same token again for a few seconds, so ask again right away (lock kept).
-            _refreshRetried = true;
-            refresh();
-        } else {
-            Application.Storage.deleteValue("rtLock");
-            finish(netError(code));
-        }
-    }
-
-    // ---------- requests ----------
-
-    // GET /rest/v1/<path>. `one`: the answer is a single row (the object Accept header), else a
-    // list. Lists come as Arrays although the SDK's callback type does not name them.
-    private function get(path as String, one as Boolean, cb as Method) as Void {
-        var headers = {
-            "apikey" => Mode.ANON,
-            "Authorization" => "Bearer " + Application.Storage.getValue("access"),
-            "Accept" => one ? "application/vnd.pgrst.object+json" : "application/json"
-        } as Dictionary<String, String>;
-        // The site sends the active company on every REST call, and its policies read it.
-        if (_company.length() > 0) {
-            headers.put("x-acting-company", _company);
-        }
-        Communications.makeWebRequest(Mode.URL + "/rest/v1/" + path, null,
-            { :method => Communications.HTTP_REQUEST_METHOD_GET, :headers => headers, :responseType => Communications.HTTP_RESPONSE_CONTENT_TYPE_JSON },
-            cb);
-    }
-
-    // A 401 on data means the access token was refused: get a new one once, and start over.
-    private function retryAuth(code as Number) as Boolean {
-        if (code == 401 && !_retried && Mode.TEST_ACCESS.length() == 0) {
-            _retried = true;
-            Application.Storage.deleteValue("access");
-            refresh();
-            return true;
-        }
-        return false;
-    }
-
-    // An answer to use: true, or the refresh has been finished with its error.
-    private function ok(code as Number, data, list as Boolean) as Boolean {
-        if (retryAuth(code)) {
-            return false;
-        }
-        var good = code == 200 && (list ? (data as Object) instanceof Array : data instanceof Dictionary);
-        if (!good) {
-            finish(netError(code));
-        }
-        return good;
+    function failed(why as Number or String) as Void {
+        finish(why instanceof String ? why : netError(why));
     }
 
     // ---------- profile and scope ----------
 
     private function profile() as Void {
-        var uid = Application.Storage.getValue("uid");
-        if (!(uid instanceof String)) {
-            refresh();
-            return;
-        }
-        _uid = uid;
+        _uid = uid();
         _step = "p";
-        get("users?select=company_id,team,course_array_member(array_id)&id=eq." + uid, true, method(:onProfile));
+        get("users?select=company_id,team,course_array_member(array_id)&id=eq." + _uid, true, method(:onProfile));
     }
 
     function onProfile(code as Number, data as Dictionary or String or ByteArray or PersistedContent.Iterator or Null) as Void {
@@ -280,7 +138,7 @@ class Direct {
             sel += (i > 0 ? "," : "") + tables[i] + "(date,events)";
             flt += "&" + tables[i] + ".date=gte." + Store.today() + "&" + tables[i] + ".date=lte." + last;
         }
-        flt += "&team_schedule.team=eq." + (_team != null ? _team : "none") + "&personal_schedule.user_id=eq." + _uid;
+        flt += "&team_schedule.team=eq." + (_team != null ? Communications.encodeURL(_team as String) : "none") + "&personal_schedule.user_id=eq." + _uid;
         _step = "s";
         get("company?select=" + sel + "&id=eq." + _company + flt, true, method(:onSchedule));
     }
@@ -516,7 +374,7 @@ class Direct {
         if (_mashov.size() == 0) {
             _out.put("mb", 0);
             _out.put("mbl", []);
-            finish(null);
+            mayCount();
             return;
         }
         var ids = [];
@@ -525,21 +383,7 @@ class Direct {
             ids.add(m[0]);
         }
         _step = "f";
-        Communications.makeWebRequest(
-            Mode.URL + "/rest/v1/rpc/my_mashov_progress",
-            { "p_mashov_ids" => ids },
-            {
-                :method => Communications.HTTP_REQUEST_METHOD_POST,
-                :headers => {
-                    "apikey" => Mode.ANON,
-                    "Authorization" => "Bearer " + Application.Storage.getValue("access"),
-                    "Content-Type" => Communications.REQUEST_CONTENT_TYPE_JSON,
-                    "x-acting-company" => _company
-                },
-                :responseType => Communications.HTTP_RESPONSE_CONTENT_TYPE_JSON
-            },
-            method(:onProgress)
-        );
+        post("/rest/v1/rpc/my_mashov_progress", { "p_mashov_ids" => ids }, null, method(:onProgress));
     }
 
     // Feedback forms I have not finished. If this fails, the count is left out (as on the server).
@@ -570,6 +414,42 @@ class Direct {
             System.println("mashov progress: " + code);
         }
         _mashov = [] as Array<Array>;
+        mayCount();
+    }
+
+    // Whether the menu offers the roll call ("rc", as from the server). Asked last and by itself,
+    // so that a failure here costs nothing else.
+    private function mayCount() as Void {
+        var was = Application.Storage.getValue("rme");
+        if (was instanceof Dictionary && _company.equals(was.get("co")) && (_team != null ? _team : "").equals(was.get("team"))
+            && Time.now().value() - (was.get("t") as Number) < 86400) {
+            offer(was);
+            return;
+        }
+        askMe(true, method(:onMe));
+    }
+
+    function onMe(code as Number, data as Dictionary or String or ByteArray or PersistedContent.Iterator or Null) as Void {
+        if (code == 200 && data instanceof Dictionary) {
+            offer(keepMe(data));
+        } else {
+            askMe(false, method(:onMeShort));
+        }
+    }
+
+    function onMeShort(code as Number, data as Dictionary or String or ByteArray or PersistedContent.Iterator or Null) as Void {
+        if (code == 200 && data instanceof Dictionary) {
+            offer(keepMe(data));
+            return;
+        }
+        System.println("me: " + code);
+        finish(null);
+    }
+
+    private function offer(user as Dictionary) as Void {
+        if (user.get("ok") == 1) {
+            _out.put("rc", 1);
+        }
         finish(null);
     }
 
@@ -842,6 +722,9 @@ class Direct {
     }
 
     private function finish(err as String?) as Void {
+        if (dead) {
+            return;
+        }
         if (err == null) {
             Store.save(_out, _lite);
         }

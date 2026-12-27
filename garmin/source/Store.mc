@@ -29,9 +29,9 @@ module Store {
         return s.length() > 8 && s.find("REPLACE-ME") == null;
     }
 
-    // Has a way to get data: the direct build always (its login is built in), else a pairing.
+    // Has a way to get data: the direct build its own login, else a pairing.
     function linked() as Boolean {
-        return Mode.DIRECT || token() != null;
+        return Mode.DIRECT ? Login.linked() : token() != null;
     }
 
     function token() as String? {

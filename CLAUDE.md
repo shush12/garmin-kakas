@@ -224,18 +224,27 @@ monkeyc -f monkey.jungle -d vivoactive5 -o bin/kakas-vivoactive5.prg -y <key.der
 - **Server** (`monkey.jungle`, the default, for everyone): data from the Kakas server, paired with a
   code. `mode/server/Mode.mc` sets `Mode.DIRECT = false`, and `mode/server/Direct.mc` is an empty
   stand-in, so the direct build's code is not in the build everyone installs.
-- **Direct** (`-f "monkey.jungle;direct.jungle"`): the watch reads Supabase itself, with a login
-  compiled in, and no server. For developers and testing. `node tools/direct.mjs --config <json
-  with supabase_url, anon_key> --token-file <refresh token>` writes `mode/direct/Mode.mc`, which
-  holds a login: it is gitignored, never commit it. The refresh token must be a session of its
-  own (Supabase refresh tokens are single use). `mode/direct-src/Direct.mc` builds the same
-  summary as `watch.ts` with the same queries and rules (sharedScope, array schedules, the
-  personal-schedule rule, repeats dropped, `x-acting-company`), so the screens do not know which
-  build they are in. Keep the two in step.
-- `Direct.mc` is the one place a Supabase refresh happens outside the server's `Account`
+- **Direct** (`-f "monkey.jungle;direct.jungle"`): the watch reads Supabase itself, with a login of
+  its own, and no server. `node tools/direct.mjs --config <json with supabase_url, anon_key>` writes
+  `mode/direct/Mode.mc` (gitignored). The user signs in on the phone (`mode/direct-src/SignIn.mc`):
+  `makeOAuthRequest` shows the site's own Google sign-in, which returns to an image on kakas.org with
+  a one-time code (PKCE; the verifier stays on the watch). It worked on a real Forerunner 265 with
+  an Android phone; the forums' reports that Google blocks Garmin's page are old. With
+  `--token-file <refresh token>` a login is compiled in instead: never commit that `Mode.mc`. The
+  token must be a session of its own (Supabase refresh tokens are single use).
+- `mode/direct-src/Direct.mc` builds the same summary as `watch.ts` with the same queries and rules
+  (sharedScope, array schedules, the personal-schedule rule, repeats dropped, `x-acting-company`), and
+  `DirectRoll.mc` does what `rollcall.ts` does, so the screens do not know which build they are in.
+  Keep them in step. The watch has no PATCH, and the Forerunner 265 sends one JSON object in a
+  request, so `DirectRoll` changes a row by an upsert, one row in each request. Unlike the server, a
+  refused write (403) keeps the count and shows the code.
+- To check a column name on the real site without a login: a GET with the public key answers 42703 for
+  one that does not exist, and 42501 (no permission) if all do.
+- `Login.mc` is the one place a Supabase refresh happens outside the server's `Account`
   object. A lock in Storage (`rtLock`) keeps the background and the app from refreshing at the
-  same time; a refused token is marked dead (`rtDead`) and never sent again, until a new build
-  brings a new seed; a refresh with no answer is sent once more right away, inside Supabase's
+  same time, and in one process the second waits for the first (`Session.renew()`); a refused token
+  is marked dead (`rtDead`) and never sent again: the watch asks for a new sign-in, and keeps a roll
+  call that was not sent; a refresh with no answer is sent once more right away, inside Supabase's
   reuse window.
 - `tools/direct.mjs --test-access <access token> --test-uid <id>`: a simulator test build with a
   short-lived access token and no refresh token, so no real login is used up. Its background

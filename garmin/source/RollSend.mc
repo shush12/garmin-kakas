@@ -22,6 +22,7 @@ module RollSend {
 (:background, :fullcolor)
 class RollService extends KakasService {
     private var _q = null;
+    private var _direct = null;
 
     function initialize() {
         KakasService.initialize();
@@ -29,7 +30,7 @@ class RollService extends KakasService {
 
     function onTemporalEvent() as Void {
         // With the app open, the app sends what was just changed.
-        if (!RollSend.waiting() || Store.token() == null || !Store.online()
+        if (!RollSend.waiting() || !Store.linked() || !Store.online()
             || Time.now().value() - ((Application.Storage.getValue("rcq") as Dictionary).get("t") as Number) < 10) {
             KakasService.onTemporalEvent();
             return;
@@ -37,6 +38,11 @@ class RollService extends KakasService {
         var q = Application.Storage.getValue("rcq") as Dictionary;
         q.put("now", Time.now().value());
         _q = q;
+        if (Mode.DIRECT) {
+            _direct = new DirectRoll(q, method(:onRoll));
+            (_direct as DirectRoll).start();
+            return;
+        }
         Communications.makeWebRequest(
             Store.server() + "/watch/rollcall",
             q,
@@ -55,6 +61,14 @@ class RollService extends KakasService {
             Application.Storage.setValue("rca", { "q" => _q, "a" => data } as Dictionary<String, Application.PropertyValueType>);
         }
         _q = null;
+        if (Mode.DIRECT) {
+            // Its many requests leave too little of the run's 30 seconds for the summary's: that
+            // is for the next run.
+            Alerts.renewGlance();
+            Alerts.run();
+            Background.exit(null);
+            return;
+        }
         KakasService.onTemporalEvent();
     }
 }
