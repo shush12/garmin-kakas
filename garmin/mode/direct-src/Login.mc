@@ -93,6 +93,8 @@ module Session {
         Application.Storage.deleteValue("scope");
         Application.Storage.deleteValue("rme");
         Application.Storage.deleteValue("rcn");
+        RollKept.base = null;
+        RollKept.synced = 0;
     }
 }
 
@@ -202,7 +204,7 @@ class DirectBase {
         return Application.Storage.getValue("uid") as String;
     }
 
-    private function auth() as Dictionary {
+    protected function auth() as Dictionary {
         var h = { "apikey" => Mode.ANON, "Authorization" => "Bearer " + Application.Storage.getValue("access") };
         // The site sends the active company on every REST call, and its policies read it.
         if (_company.length() > 0) {

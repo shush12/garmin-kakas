@@ -13,7 +13,7 @@
 //   polls                                     poll
 //   messages (full)                           message
 //   [feedback progress (full)]                rpc/my_mashov_progress
-//   [may I count my team? (full, once a day)] users
+//   [may I count my team? (full, once an hour)] users
 import Toybox.Application;
 import Toybox.Communications;
 import Toybox.Lang;
@@ -43,6 +43,9 @@ class Direct extends DirectBase {
     }
 
     function ready() as Void {
+        if (dead) {
+            return;
+        }
         profile();
     }
 
@@ -422,7 +425,7 @@ class Direct extends DirectBase {
     private function mayCount() as Void {
         var was = Application.Storage.getValue("rme");
         if (was instanceof Dictionary && _company.equals(was.get("co")) && (_team != null ? _team : "").equals(was.get("team"))
-            && Time.now().value() - (was.get("t") as Number) < 86400) {
+            && Time.now().value() - (was.get("t") as Number) < 3600) {
             offer(was);
             return;
         }

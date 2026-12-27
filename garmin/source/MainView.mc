@@ -232,7 +232,10 @@ class MainView extends WatchUi.View {
             return;
         }
         if (Store.linked()) {
-            fetch();
+            // The direct build's many requests would keep a roll call waiting.
+            if (!Mode.DIRECT || Saved.summary() == null || (Roll.menu == null && !Roll._busy)) {
+                fetch();
+            }
         } else {
             startPairing();
         }
@@ -759,6 +762,63 @@ class MainDelegate extends WatchUi.BehaviorDelegate {
         return true;
     }
 
+    // When a swipe to the side last opened a screen. A swipe comes as a drag, and then as a swipe or
+    // BACK: the second must not count again, and it may go to the screen that was opened.
+    private static var _swiped as Number = -1000;
+    (:fullcolor)
+    private var _from as Array<Number>? = null;
+
+    static function justSwiped() as Boolean {
+        var ms = System.getTimer() - _swiped;
+        return ms >= 0 && ms < 500;
+    }
+
+    // To the left: the timeline. To the right: the roll call, for who may count; for the others it
+    // stays the watch's own BACK.
+    private function side(left as Boolean) as Boolean {
+        if (justSwiped()) {
+            return true;
+        }
+        if (!_view.ready() || (!left && !Roll.offered())) {
+            return false;
+        }
+        _swiped = System.getTimer();
+        if (left) {
+            var t = new TimelineView(true);
+            WatchUi.pushView(t, new TimelineDelegate(t, _view, 1), WatchUi.SLIDE_LEFT);
+        } else {
+            WatchUi.pushView(RollMenus.open(), new RollDelegate(false), WatchUi.SLIDE_RIGHT);
+        }
+        return true;
+    }
+
+    // Connect IQ 3.3 and up; the older watches have no touchscreen anyway.
+    (:fullcolor)
+    function onDrag(evt as WatchUi.DragEvent) as Boolean {
+        var at = evt.getCoordinates();
+        if (evt.getType() == WatchUi.DRAG_TYPE_START) {
+            _from = at;
+        } else if (evt.getType() == WatchUi.DRAG_TYPE_STOP && _from != null) {
+            var dx = at[0] - (_from as Array<Number>)[0];
+            var dy = at[1] - (_from as Array<Number>)[1];
+            _from = null;
+            if (dx.abs() > dy.abs() && dx.abs() > Ui.width / 6) {
+                return side(dx < 0);
+            }
+        }
+        return false;
+    }
+
+    function onSwipe(evt as WatchUi.SwipeEvent) as Boolean {
+        var d = evt.getDirection();
+        return (d == WatchUi.SWIPE_LEFT || d == WatchUi.SWIPE_RIGHT) && side(d == WatchUi.SWIPE_LEFT);
+    }
+
+    // The button closes the app (false: the system's own); a swipe comes here first, then to onSwipe.
+    function onBack() as Boolean {
+        return justSwiped();
+    }
+
     // Not handled here, so that a tap comes to onTap and START to onKey.
     function onSelect() as Boolean {
         return false;
@@ -825,8 +885,11 @@ module HebMenu {
     // From the home screen (depth 0) or a section (depth 1).
     function settings(view as MainView, depth as Number) as Void {
         var items = Roll.offered() ? [[:roll, "ממ\"יה", null]] : [];
-        items.addAll([[:refresh, "רענון", null], [:style, "עיצוב המסך", null],
-            [:timeline, "ציר זמן", null], [:prefs, "הגדרות", null], [:unpair, "ניתוק השעון", Ui.WARN]]);
+        items.addAll([[:refresh, "רענון", null], [:style, "עיצוב המסך", null]]);
+        if (!System.getDeviceSettings().isTouchScreen) {
+            items.add([:timeline, "ציר זמן", null]);    // else a swipe to the left on the home screen
+        }
+        items.addAll([[:prefs, "הגדרות", null], [:unpair, "ניתוק השעון", Ui.WARN]]);
         WatchUi.pushView(make("קקסיה", items),
             new KakasMenuDelegate(view, depth), WatchUi.SLIDE_UP);
     }

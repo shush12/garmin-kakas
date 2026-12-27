@@ -5,7 +5,11 @@
 //
 // The watch has no PATCH, and its requests hold one JSON object. So a row is changed by an upsert
 // (POST with Prefer: resolution=merge-duplicates), one row in each request. An upsert needs the
-// row's required fields too: they are sent as they were just read.
+// row's required fields too: they are sent as they were last read.
+//
+// Each request takes a second or more over Bluetooth, so: up to three are out at once; a mark made
+// soon after the list was read is written without reading it again (RollKept.base); and what the
+// user need not wait for (the statistics, the names) goes after the answer.
 import Toybox.Application;
 import Toybox.Communications;
 import Toybox.Lang;
@@ -20,7 +24,10 @@ class DirectRoll extends DirectBase {
     private const OLD = 43200;      // seconds: marks older than this are another day's
     private const GRACE = 60;       // seconds of difference between the clocks
 
-    private enum { MEMBER, MARK_LOG, SETTING, COUNT_LOG }
+    private const READ = 90;        // seconds a list that was read is good enough to write by
+
+    private enum { MEMBERS, SETTINGS, LOGS, MEMBER, MARK_LOG, SETTING, COUNT_LOG, SYNC, NAMES, ROSTER }
+    private enum { FIRST_SYNC, READING, WRITING, STATS, AFTER }
 
     private var _q as Dictionary;
     private var _done as Method;    // method(code as Number, data as Dictionary?) as Void
@@ -34,12 +41,32 @@ class DirectRoll extends DirectBase {
     private var _minutes = 15;
     private var _from = 0;          // when the count of these marks started
     private var _put as Dictionary = {};        // what changes in the setting
-    private var _todo as Array<Array<Number>> = [];     // [what, index] still to write
+    private var _logs as Array<Number> = [];    // when counts ended, by the site's log
+    private var _stats as Array<Array<Number>> = [];
+    private var _told = false;      // the answer was given
+    private var _bg as Boolean;
 
-    function initialize(q as Dictionary, done as Method) {
+    private var _todo as Array<Array<Number>> = [];     // [what, index] still to send
+    private var _phase = 0;
+    private var _out = 0;           // requests that are out, and how many may be
+    private var _lanes = 3;
+    private var _run = 0;           // an answer to an earlier run is not for this one
+
+    // `bg`: from the background, which ends with the answer.
+    function initialize(q as Dictionary, bg as Boolean, done as Method) {
         DirectBase.initialize();
         _q = q;
+        _bg = bg;
         _done = done;
+    }
+
+    // The last one's statistics are still going out: leave them their place in the phone's queue.
+    function share() as Void {
+        _lanes = 2;
+    }
+
+    function idle() as Boolean {
+        return dead || (_out == 0 && _todo.size() == 0);
     }
 
     private function changed() as Boolean {
@@ -47,7 +74,9 @@ class DirectRoll extends DirectBase {
     }
 
     function ready() as Void {
-        _todo = [] as Array<Array<Number>>;
+        if (dead) {
+            return;
+        }
         _put = {};
         var user = Application.Storage.getValue("rme");
         if (user instanceof Dictionary) {
@@ -63,8 +92,13 @@ class DirectRoll extends DirectBase {
     }
 
     private function end(code as Number, data as Dictionary?) as Void {
-        if (!dead) {
-            dead = true;
+        if (code != 200) {
+            _run++;                     // the rest is not waited for
+            _todo = [];
+            RollKept.base = null;       // who knows what was written
+        }
+        if (!dead && !_told) {
+            _told = true;
             System.println("roll " + (changed() ? "sent " : "list ") + code + " " + _step);
             _done.invoke(code, data);
         }
@@ -84,78 +118,187 @@ class DirectRoll extends DirectBase {
         _me = user;
         _company = user.get("co") as String;
         _team = Communications.encodeURL(user.get("team") as String);
-        if (changed() || Time.now().value() - RollNames.synced < 300) {
-            members();
+        var b = RollKept.base;
+        if (b != null && changed() && (_q.get("f") as Array).size() == 0 && b.get("of").equals(_company + _team)
+            && Time.now().value() - (b.get("t") as Number) < READ) {
+            _rows = b.get("rows") as Array<Dictionary>;
+            _setting = b.get("id");
+            _started = b.get("s") as Number;
+            _ended = b.get("e") as Number;
+            _minutes = b.get("a") as Number;
+            _logs = [];
+            write();
             return;
         }
-        // The site's own function, as its page calls it: brings the list up to date with who is
-        // in the team. The list is good enough without it.
-        _step = "y";
-        RollNames.synced = Time.now().value();
-        post("/rest/v1/rpc/sync_roll_call_members", { "p_company_id" => _company }, null, method(:onSync));
-    }
-
-    function onSync(code as Number, data as Dictionary or String or ByteArray or PersistedContent.Iterator or Null) as Void {
-        if (!dead && !refusedToken(code)) {
-            members();
-        }
+        read();
     }
 
     private function mine() as String {
         return "&company_id=eq." + _company + "&team=eq." + _team;
     }
 
-    private function members() as Void {
-        _step = "m";
-        get("roll_call_member?select=id,user_id,full_name,is_present,absence_reason,sort_order" + mine() + "&order=sort_order.asc&limit=100", false, method(:onMembers));
+    // ---------- requests, a few at once ----------
+
+    private function begin(phase as Number, todo as Array<Array<Number>>) as Void {
+        _phase = phase;
+        _todo = todo;
+        _run++;
+        _out = 0;
+        pump();
     }
 
-    function onMembers(code as Number, data as Dictionary or String or ByteArray or PersistedContent.Iterator or Null) as Void {
-        if (dead || !ok(code, data, true)) {
-            return;
+    private function pump() as Void {
+        while (_out < _lanes && _todo.size() > 0) {
+            var it = _todo[0];
+            _todo = _todo.slice(1, null);
+            _out++;
+            send(it[0], it[1]);
         }
-        _rows = data as Object as Array<Dictionary>;
-        _step = "s";
-        get("roll_call_setting?select=id,count_started_at,count_finished_at,auto_clear_minutes" + mine() + "&limit=1", false, method(:onSetting));
+        if (_out == 0) {
+            next();
+        }
     }
 
-    function onSetting(code as Number, data as Dictionary or String or ByteArray or PersistedContent.Iterator or Null) as Void {
-        if (dead || !ok(code, data, true)) {
+    function onAnswer(code as Number, data as Dictionary or String or ByteArray or PersistedContent.Iterator or Null, context as Object) as Void {
+        var c = context as Array<Number>;
+        if (dead || c[0] != _run) {
             return;
         }
-        var all = data as Object as Array;
-        _setting = null;
-        _started = 0;
-        _ended = 0;
-        _minutes = CLEAR;
-        if (all.size() > 0) {
-            var s = all[0] as Dictionary;
-            _setting = s.get("id");
-            _started = seconds(s.get("count_started_at"));
-            _ended = seconds(s.get("count_finished_at"));
-            if (s.get("auto_clear_minutes") instanceof Number) {
-                _minutes = s.get("auto_clear_minutes") as Number;
+        since = Time.now().value();
+        _out--;
+        if (code == Communications.BLE_QUEUE_FULL && _out > 0) {
+            // Too many at once for this phone: wait for the others.
+            _lanes = _out;
+            _todo = ([[c[1], c[2]]] as Array<Array<Number>>).addAll(_todo) as Array<Array<Number>>;
+            return;
+        }
+        if (code == 401 && _told) {
+            return;                     // what is left can wait for another time
+        }
+        if (refusedToken(code)) {
+            _run++;
+            return;                     // ready() starts over
+        }
+        if (took(c[1], c[2], code, data)) {
+            pump();
+        }
+    }
+
+    // The phase is done.
+    private function next() as Void {
+        if (_phase == FIRST_SYNC) {
+            read();
+        } else if (_phase == READING) {
+            if (_rows.size() == 0 && !changed() && Time.now().value() - RollKept.synced > 60) {
+                begin(FIRST_SYNC, [[SYNC, 0]]);     // the site makes the list the first time
+                return;
+            }
+            RollKept.base = { "t" => Time.now().value(), "of" => _company + _team, "rows" => _rows, "id" => _setting, "s" => _started, "e" => _ended, "a" => _minutes };
+            if (changed()) {
+                write();
+                return;
+            }
+            view();
+            // Then what makes the next list better: who joined the team, by the site's own function,
+            // as its page calls it, and the names.
+            var todo = [] as Array<Array<Number>>;
+            if (Time.now().value() - RollKept.synced > 300) {
+                todo.add([SYNC, 0]);
+            }
+            if (!named()) {
+                todo.add([NAMES, 0]);
+            }
+            if (todo.size() > 0) {
+                begin(AFTER, todo);
+            }
+        } else if (_phase == WRITING) {
+            if (!_bg) {
+                view();
+            }
+            if (_bg || _stats.size() > 0) {
+                _lanes = _bg ? _lanes : 2;
+                begin(STATS, _stats);
+            }
+        } else if (_phase == STATS && _bg) {
+            view();
+        }
+    }
+
+    private function read() as Void {
+        var todo = [[MEMBERS, 0], [SETTINGS, 0]] as Array<Array<Number>>;
+        if (changed()) {
+            todo.add([LOGS, 0]);
+        }
+        begin(READING, todo);
+    }
+
+    private function write() as Void {
+        var todo = plan(_logs);
+        begin(WRITING, todo);
+    }
+
+    private function list(data) as Array<Dictionary> {
+        return data as Object as Array<Dictionary>;
+    }
+
+    // Takes an answer in. False: it failed, and that was the end.
+    private function took(what as Number, i as Number, code as Number, data) as Boolean {
+        var good = (code == 200 || code == 201) && data instanceof Array;
+        if (what == SYNC) {
+            return true;                // the list is good enough without it
+        } else if (what == NAMES || what == ROSTER) {
+            gotNames(what, code, data);
+            return true;
+        } else if (what == MARK_LOG) {
+            return true;                // as on the site, the statistics may fail
+        } else if (!good || (what > LOGS && list(data).size() == 0)) {
+            _step = ["m", "s", "l", "wm", "", "ws", "wc"][what];
+            failed(code == 200 || code == 201 ? (what > LOGS ? 403 : -400) : code);
+            return false;
+        }
+        var b = RollKept.base;
+        if (what == MEMBERS) {
+            _rows = list(data);
+        } else if (what == SETTINGS) {
+            _setting = null;
+            _started = 0;
+            _ended = 0;
+            _minutes = CLEAR;
+            if (list(data).size() > 0) {
+                var s = list(data)[0];
+                _setting = s.get("id");
+                _started = seconds(s.get("count_started_at"));
+                _ended = seconds(s.get("count_finished_at"));
+                if (s.get("auto_clear_minutes") instanceof Number) {
+                    _minutes = s.get("auto_clear_minutes") as Number;
+                }
+            }
+        } else if (what == LOGS) {
+            _logs = [];
+            for (var j = 0; j < list(data).size(); j++) {
+                _logs.add(seconds(list(data)[j].get("finished_at")));
+            }
+        } else if (what == MEMBER) {
+            var why = reason(_rows[i], _q.get("r") as Dictionary, Time.now().value());
+            _rows[i].put("is_present", _want[i]);
+            if (why != null) {
+                _rows[i].put("absence_reason", why);
+            }
+        } else if (what == SETTING) {
+            if (_put.hasKey("count_started_at")) {
+                _started = _put.get("count_started_at") != null ? _put.get("count_started_at") as Number : 0;
+            }
+            if (_put.hasKey("count_finished_at")) {
+                _ended = _put.get("count_finished_at") != null ? _put.get("count_finished_at") as Number : 0;
+            }
+            _setting = list(data)[0].get("id");
+            if (b != null) {
+                b.put("id", _setting);
+                b.put("s", _started);
+                b.put("e", _ended);
             }
         }
-        if (!changed()) {
-            names();
-            return;
-        }
-        _step = "l";
-        get("roll_call_count_log?select=finished_at" + mine() + "&order=finished_at.desc&limit=20", false, method(:onLogs));
-    }
-
-    function onLogs(code as Number, data as Dictionary or String or ByteArray or PersistedContent.Iterator or Null) as Void {
-        if (dead || !ok(code, data, true)) {
-            return;
-        }
-        var logs = [] as Array<Number>;
-        var all = data as Object as Array;
-        for (var i = 0; i < all.size(); i++) {
-            logs.add(seconds((all[i] as Dictionary).get("finished_at")));
-        }
-        plan(logs);
-        next();
+        return true;
     }
 
     // ---------- what to write (the server's RollCall.apply()) ----------
@@ -164,7 +307,9 @@ class DirectRoll extends DirectBase {
         return _ended != 0 && _ended + _minutes * 60 <= now;
     }
 
-    private function plan(logs as Array<Number>) as Void {
+    private function plan(logs as Array<Number>) as Array<Array<Number>> {
+        var todo = [] as Array<Array<Number>>;
+        _stats = [];
         var now = Time.now().value();
         var m = _q.get("m") as Dictionary;
         var r = _q.get("r") as Dictionary;
@@ -224,9 +369,9 @@ class DirectRoll extends DirectBase {
             some = some || on;
             // Reasons outlive a count on the site, so they are only checked for age.
             if (on != was || reason(row, r, now) != null) {
-                _todo.add([MEMBER, i]);
+                todo.add([MEMBER, i]);
                 if (on && !was) {
-                    _todo.add([MARK_LOG, i]);
+                    _stats.add([MARK_LOG, i]);
                 }
             }
         }
@@ -247,10 +392,11 @@ class DirectRoll extends DirectBase {
                 _put.put("count_started_at", null);
             }
             if (_put.size() > 0) {
-                _todo.add([SETTING, 0]);
+                todo.add([SETTING, 0]);
             }
         }
-        _todo.addAll(ends);
+        todo.addAll(ends);
+        return todo;
     }
 
     private function fresh(at as Number, newer as Number, now as Number) as Boolean {
@@ -269,13 +415,27 @@ class DirectRoll extends DirectBase {
 
     // ---------- writing, one row at a time ----------
 
-    private function next() as Void {
-        if (_todo.size() == 0) {
-            view();
+    private function send(what as Number, i as Number) as Void {
+        if (what == MEMBERS) {
+            ask("roll_call_member?select=id,user_id,full_name,is_present,absence_reason,sort_order" + mine() + "&order=sort_order.asc&limit=100", [_run, what, i]);
+            return;
+        } else if (what == SETTINGS) {
+            ask("roll_call_setting?select=id,count_started_at,count_finished_at,auto_clear_minutes" + mine() + "&limit=1", [_run, what, i]);
+            return;
+        } else if (what == LOGS) {
+            ask("roll_call_count_log?select=finished_at" + mine() + "&order=finished_at.desc&limit=20", [_run, what, i]);
+            return;
+        } else if (what == NAMES) {
+            ask("users?select=id,display_name,position,team&company_id=eq." + _company + "&team=eq." + _team + "&limit=100", [_run, what, i]);
+            return;
+        } else if (what == SYNC) {
+            RollKept.synced = Time.now().value();
+            tell("/rest/v1/rpc/sync_roll_call_members", { "p_company_id" => _company }, null, [_run, what, i]);
+            return;
+        } else if (what == ROSTER) {
+            tell("/functions/v1/getRoster", { "company_id" => _company }, null, [_run, what, i]);
             return;
         }
-        var what = _todo[0][0];
-        var i = _todo[0][1];
         var row = { "company_id" => _company, "team" => _me.get("team") };
         var now = Time.now().value();
         if (what == MEMBER) {
@@ -293,7 +453,7 @@ class DirectRoll extends DirectBase {
             if (why != null) {
                 row.put("absence_reason", why);
             }
-            write("m", "roll_call_member", row, true);
+            put(what, i, "roll_call_member", row, true);
         } else if (what == MARK_LOG) {
             // For the site's statistics.
             var p = _rows[i];
@@ -309,7 +469,7 @@ class DirectRoll extends DirectBase {
                 row.put("count_started_at", iso(_from));
                 row.put("seconds_from_start", at > _from ? at - _from : 0);
             }
-            write("g", "roll_call_mark_log", row, false);
+            put(what, i, "roll_call_mark_log", row, false);
         } else if (what == SETTING) {
             row.put("auto_clear_minutes", _minutes);
             if (_setting != null) {
@@ -320,7 +480,7 @@ class DirectRoll extends DirectBase {
                 var v = _put.get(keys[k]);
                 row.put(keys[k] as String, v == null ? null : iso(v as Number));
             }
-            write("s", "roll_call_setting", row, _setting != null);
+            put(what, i, "roll_call_setting", row, _setting != null);
         } else {
             var c = (_q.get("f") as Array<Array<Number> >)[i];
             row.put("finished_at", iso(c[1]));
@@ -330,43 +490,36 @@ class DirectRoll extends DirectBase {
             }
             row.put("present_count", c[2]);
             row.put("total_count", c[3]);
-            write("c", "roll_call_count_log", row, false);
+            put(what, i, "roll_call_count_log", row, false);
         }
     }
 
-    private function write(step as String, table as String, row as Dictionary, there as Boolean) as Void {
-        _step = "w" + step;
-        post("/rest/v1/" + table + "?select=id", row, there ? "resolution=merge-duplicates,return=representation" : "return=representation", method(:onWritten));
+    private function put(what as Number, i as Number, table as String, row as Dictionary, there as Boolean) as Void {
+        tell("/rest/v1/" + table + "?select=id", row, there ? "resolution=merge-duplicates,return=representation" : "return=representation", [_run, what, i]);
     }
 
-    function onWritten(code as Number, data as Dictionary or String or ByteArray or PersistedContent.Iterator or Null) as Void {
-        if (dead || refusedToken(code)) {
-            return;
+    private function ask(path as String, context as Array<Number>) as Void {
+        request(Communications.HTTP_REQUEST_METHOD_GET, "/rest/v1/" + path, null, null, context);
+    }
+
+    private function tell(path as String, body as Dictionary, prefer as String?, context as Array<Number>) as Void {
+        request(Communications.HTTP_REQUEST_METHOD_POST, path, body, prefer, context);
+    }
+
+    private function request(how as Communications.HttpRequestMethod, path as String, body as Dictionary?, prefer as String?, context as Array<Number>) as Void {
+        since = Time.now().value();
+        var h = auth();
+        if (body != null) {
+            h.put("Content-Type", Communications.REQUEST_CONTENT_TYPE_JSON);
+        } else {
+            h.put("Accept", "application/json");
         }
-        var what = _todo[0][0];
-        var good = (code == 200 || code == 201) && (data as Object) instanceof Array && (data as Object as Array).size() > 0;
-        // As on the site, the statistics may fail without failing the count.
-        if (!good && what != MARK_LOG) {
-            failed(code == 200 || code == 201 ? 403 : code);
-            return;
+        if (prefer != null) {
+            h.put("Prefer", prefer);
         }
-        if (what == MEMBER) {
-            var row = _rows[_todo[0][1]];
-            var why = reason(row, _q.get("r") as Dictionary, Time.now().value());
-            row.put("is_present", _want[_todo[0][1]]);
-            if (why != null) {
-                row.put("absence_reason", why);
-            }
-        } else if (what == SETTING) {
-            if (_put.hasKey("count_started_at")) {
-                _started = _put.get("count_started_at") != null ? _put.get("count_started_at") as Number : 0;
-            }
-            if (_put.hasKey("count_finished_at")) {
-                _ended = _put.get("count_finished_at") != null ? _put.get("count_finished_at") as Number : 0;
-            }
-        }
-        _todo = _todo.slice(1, null);
-        next();
+        Communications.makeWebRequest(Mode.URL + path, body,
+            { :method => how, :headers => h, :responseType => Communications.HTTP_RESPONSE_CONTENT_TYPE_JSON, :context => context },
+            method(:onAnswer));
     }
 
     // ---------- names ----------
@@ -374,14 +527,9 @@ class DirectRoll extends DirectBase {
     // The names people chose on the site, and who the team's commander is: {user id: [name, 1 or 0]},
     // kept for a day in "rcn". The list has everyone's full name without them. The table may
     // show only my own row; then the site's own function for it, which gives the whole company.
-    private function names() as Void {
+    private function named() as Boolean {
         var n = Application.Storage.getValue("rcn");
-        if (n instanceof Dictionary && Time.now().value() - (n.get("t") as Number) < 86400 && unknown(n.get("u") as Dictionary) == 0) {
-            view();
-            return;
-        }
-        _step = "n";
-        get("users?select=id,display_name,position,team&company_id=eq." + _company + "&team=eq." + _team + "&limit=100", false, method(:onNames));
+        return n instanceof Dictionary && Time.now().value() - (n.get("t") as Number) < 86400 && unknown(n.get("u") as Dictionary) == 0;
     }
 
     private function unknown(names as Dictionary) as Number {
@@ -395,31 +543,20 @@ class DirectRoll extends DirectBase {
         return n;
     }
 
-    function onNames(code as Number, data as Dictionary or String or ByteArray or PersistedContent.Iterator or Null) as Void {
-        if (dead) {
+    private function gotNames(what as Number, code as Number, data) as Void {
+        var all = what == NAMES ? data : (data instanceof Dictionary ? data.get("users") : null);
+        var names = code == 200 && all instanceof Array ? ours(all) : {};
+        if (what == NAMES && unknown(names) > 0) {
+            _todo.add([ROSTER, 0]);
             return;
         }
-        var names = code == 200 && (data as Object) instanceof Array ? named(data as Object as Array) : {};
-        if (unknown(names) == 0) {
-            keepNames(names);
-            view();
-            return;
-        }
-        post("/functions/v1/getRoster", { "company_id" => _company }, null, method(:onRoster));
-    }
-
-    function onRoster(code as Number, data as Dictionary or String or ByteArray or PersistedContent.Iterator or Null) as Void {
-        if (dead) {
-            return;
-        }
-        var names = code == 200 && data instanceof Dictionary && data.get("users") instanceof Array ? named(data.get("users") as Array) : {};
         if (names.size() > 0 || !(Application.Storage.getValue("rcn") instanceof Dictionary)) {
             keepNames(names);
+            RollKept.again = true;
         }
-        view();
     }
 
-    private function named(users as Array) as Dictionary {
+    private function ours(users as Array) as Dictionary {
         var out = {};
         for (var i = 0; i < users.size(); i++) {
             var u = users[i];
@@ -462,8 +599,8 @@ class DirectRoll extends DirectBase {
             while (at > 0 && before(key, keys[at - 1])) {
                 at--;
             }
-            out = put(out, p, at) as Array<Array>;
-            keys = put(keys, key, at) as Array<Array<Char> >;
+            out = into(out, p, at) as Array<Array>;
+            keys = into(keys, key, at) as Array<Array<Char> >;
         }
         end(200, {
             "m" => out,
@@ -475,7 +612,7 @@ class DirectRoll extends DirectBase {
         });
     }
 
-    private function put(list as Array, item, at as Number) as Array {
+    private function into(list as Array, item, at as Number) as Array {
         var out = list.slice(0, at);
         out.add(item);
         out.addAll(list.slice(at, null));
@@ -530,7 +667,10 @@ class DirectRoll extends DirectBase {
     }
 }
 
+// What this process remembers between requests.
 (:background)
-module RollNames {
-    var synced = 0;     // when the site last brought the list up to date for us
+module RollKept {
+    var synced = 0;                 // when the site last brought the list up to date for us
+    var base = null as Dictionary?; // the list as last read from the site, with what was written since
+    var again = false;              // names came: the list on the screen is worth asking for again
 }

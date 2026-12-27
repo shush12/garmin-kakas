@@ -13,6 +13,7 @@ import Toybox.Lang;
 import Toybox.PersistedContent;
 import Toybox.System;
 import Toybox.Time;
+import Toybox.Timer;
 import Toybox.WatchUi;
 
 module Roll {
@@ -42,6 +43,7 @@ module Roll {
     var _got = 0;           // when the list came
     var _main = null;
     var _in = null;         // gets the server's answers
+    var _timer = null;
     var _direct = null;     // the direct build's request (DirectRoll.mc)
     var _code = 0;          // the last answer's
 
@@ -51,6 +53,12 @@ module Roll {
 
     // Is there a roll call for this user?
     function offered() as Boolean {
+        if (Mode.DIRECT) {
+            var user = Application.Storage.getValue("rme");
+            if (user instanceof Dictionary && user.get("ok") != 1) {
+                return false;       // no longer
+            }
+        }
         var sum = Saved.summary();
         return (sum != null && sum.get("rc") != null) || Application.Storage.getValue("rc") != null;
     }
@@ -140,6 +148,22 @@ module Roll {
             Alerts.scheduleNext();      // the background sends it, should the app be closed
         }
         redraw();
+        soon(700);
+    }
+
+    // Sends without waiting for tick(), but after a moment, so that a few quick taps go together.
+    function soon(ms as Number) as Void {
+        if (_main == null) {
+            return;
+        }
+        if (_in == null) {
+            _in = new RollAnswer();
+        }
+        if (_timer == null) {
+            _timer = new Timer.Timer();
+        }
+        (_timer as Timer.Timer).stop();
+        (_timer as Timer.Timer).start((_in as RollAnswer).method(:onSoon), ms, false);
     }
 
     // The site clears an ended count after a while (15 minutes, unless set there).
@@ -288,7 +312,7 @@ module Roll {
         }
         var age = t - _got;
         var get = people == null ? !refused
-            : (menu != null ? age >= OPEN : (age >= CLOSED && Store.every() != 0));
+            : (menu != null ? age >= OPEN || (Mode.DIRECT && RollKept.again) : (age >= CLOSED && Store.every() != 0));
         if (_q != null || get) {
             send();
         }
@@ -305,7 +329,12 @@ module Roll {
             _in = new RollAnswer();
         }
         if (Mode.DIRECT) {
-            _direct = new DirectRoll(q, (_in as RollAnswer).method(:onDirect));
+            RollKept.again = false;
+            var last = _direct as DirectRoll?;
+            _direct = new DirectRoll(q, false, (_in as RollAnswer).method(:onDirect));
+            if (last != null && !last.idle()) {
+                (_direct as DirectRoll).share();
+            }
             redraw();
             (_direct as DirectRoll).start();
             return;
@@ -355,8 +384,15 @@ module Roll {
             _fails = 0;
             _next = 0;
             take(sent as Dictionary, data);
+            if (_q != null) {
+                soon(50);       // marked meanwhile
+            }
         } else {
             failed();
+            if (Mode.DIRECT && code == Communications.BLE_QUEUE_FULL && _fails < 5) {
+                _next = 0;          // other requests filled the phone's queue: it empties soon
+                soon(2000);
+            }
             if (code == 401 && _main != null) {
                 (_main as MainView).refresh();      // its own answer says what to do
             }
@@ -500,6 +536,12 @@ class RollAnswer {
 
     function onAnswer(code as Number, data as Dictionary or String or ByteArray or PersistedContent.Iterator or Null) as Void {
         Roll.answer(code, data);
+    }
+
+    function onSoon() as Void {
+        if (Roll._main != null) {
+            Roll.tick(Roll._main as MainView);
+        }
     }
 
     function onDirect(code as Number, data as Dictionary?) as Void {
@@ -678,6 +720,7 @@ module RollMenus {
         Roll.settle();
         var m = new RollMenu(false);
         Roll.menu = m;
+        Roll.soon(50);
         return m;
     }
 
@@ -748,6 +791,9 @@ class RollDelegate extends WatchUi.Menu2InputDelegate {
 
     function onBack() as Void {
         if (!_absent) {
+            if (MainDelegate.justSwiped()) {
+                return;     // the swipe that opened it, which is BACK as well
+            }
             Roll.menu = null;
             if (Roll.waiting()) {
                 Alerts.scheduleNext();

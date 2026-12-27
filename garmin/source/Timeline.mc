@@ -386,14 +386,13 @@ class TimelineView extends WatchUi.View {
         }
 
         var gap = w * 3 / 100;
-        // Both days' names, over what scrolls under them. Tomorrow is at the right, where a swipe
-        // to the left brings it from.
+        // Both days' names, over what scrolls under them. Hebrew reads from the right: today first.
         dc.setColor(Graphics.COLOR_BLACK, Graphics.COLOR_BLACK);
         dc.fillRectangle(0, 0, w, _top);
         dc.setColor(_today ? (_old ? Ui.WARN : Ui.ACCENT) : Palette.DIM, Graphics.COLOR_TRANSPARENT);
-        dc.drawText(w / 2 - gap, h * 10 / 100, Ui.fs, Rtl.line(_names[0]), Graphics.TEXT_JUSTIFY_RIGHT | Graphics.TEXT_JUSTIFY_VCENTER);
+        dc.drawText(w / 2 + gap, h * 10 / 100, Ui.fs, Rtl.line(_names[0]), Graphics.TEXT_JUSTIFY_LEFT | Graphics.TEXT_JUSTIFY_VCENTER);
         dc.setColor(_today ? Palette.DIM : Ui.ACCENT, Graphics.COLOR_TRANSPARENT);
-        dc.drawText(w / 2 + gap, h * 10 / 100, Ui.fs, Rtl.line(_names[1]), Graphics.TEXT_JUSTIFY_LEFT | Graphics.TEXT_JUSTIFY_VCENTER);
+        dc.drawText(w / 2 - gap, h * 10 / 100, Ui.fs, Rtl.line(_names[1]), Graphics.TEXT_JUSTIFY_RIGHT | Graphics.TEXT_JUSTIFY_VCENTER);
     }
 
     private function block(dc as Dc, b as TimelineBlock, x0 as Number, x1 as Number, live as Boolean, now as Number,
@@ -508,7 +507,7 @@ class TimelineDelegate extends WatchUi.BehaviorDelegate {
 
     private function justTurned() as Boolean {
         var ms = System.getTimer() - _turned;
-        return ms >= 0 && ms < 500;
+        return (ms >= 0 && ms < 500) || MainDelegate.justSwiped();
     }
 
     // To the other day, sliding the way the finger went.

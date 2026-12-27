@@ -39,7 +39,7 @@ class RollService extends KakasService {
         q.put("now", Time.now().value());
         _q = q;
         if (Mode.DIRECT) {
-            _direct = new DirectRoll(q, method(:onRoll));
+            _direct = new DirectRoll(q, true, method(:onRoll));
             (_direct as DirectRoll).start();
             return;
         }

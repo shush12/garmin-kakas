@@ -20,7 +20,14 @@ class DirectRoll {
     var since = 0;
     var dead = false;
 
-    function initialize(q as Dictionary, done as Method) {
+    function share() as Void {
+    }
+
+    function idle() as Boolean {
+        return true;
+    }
+
+    function initialize(q as Dictionary, bg as Boolean, done as Method) {
     }
 
     function start() as Void {
@@ -32,6 +39,10 @@ module Login {
     function linked() as Boolean {
         return false;
     }
+}
+
+module RollKept {
+    var again = false;
 }
 
 module SignIn {

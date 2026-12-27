@@ -238,6 +238,11 @@ monkeyc -f monkey.jungle -d vivoactive5 -o bin/kakas-vivoactive5.prg -y <key.der
   Keep them in step. The watch has no PATCH, and the Forerunner 265 sends one JSON object in a
   request, so `DirectRoll` changes a row by an upsert, one row in each request. Unlike the server, a
   refused write (403) keeps the count and shows the code.
+- Each request takes a second or more over Bluetooth, so `DirectRoll` sends up to three at once (fewer
+  after `BLE_QUEUE_FULL`), writes by a list read in the last 90 seconds without reading it again
+  (`RollKept.base`; any failure drops it), and answers the screen before the statistics
+  (`roll_call_mark_log`) go out: closing the app right then loses those, not the marks. `Roll.soon()`
+  sends without waiting for `tick()`.
 - To check a column name on the real site without a login: a GET with the public key answers 42703 for
   one that does not exist, and 42501 (no permission) if all do.
 - `Login.mc` is the one place a Supabase refresh happens outside the server's `Account`
@@ -253,7 +258,8 @@ monkeyc -f monkey.jungle -d vivoactive5 -o bin/kakas-vivoactive5.prg -y <key.der
 
 ### Code map (`garmin/source`)
 
-- `Roll.mc`: the team's roll call (ממ"יה), in the menu when the summary has `rc` or a list is saved.
+- `Roll.mc`: the team's roll call (ממ"יה), by a swipe to the right on the home screen
+  and in the menu, when the summary has `rc` or a list is saved.
   Counting never waits for the phone. In Storage: `rc` the server's last list, `rcq` the changes
   not sent yet (by person, with times), `rca` an answer the background got, for the app to take in.
   The app sends from `Roll.tick()`; closed, the background does (`RollSend.mc`), with a run every
@@ -276,7 +282,8 @@ monkeyc -f monkey.jungle -d vivoactive5 -o bin/kakas-vivoactive5.prg -y <key.der
   today no run is set. It reads the day's events from `evs`, not
   the full summary, and its text has no Hebrew, since the wake prompt is built-in UI. The settings
   (`sAlert`, `sSkip`, `sBrief`, `sEvery` in Storage) are in the menu's "הגדרות" (`HebMenu.prefs`).
-- `Timeline.mc`: the day on an hour scale, from the menu's "ציר זמן": dark cards with a stripe in the
+- `Timeline.mc`: the day on an hour scale, from a swipe to the left on the home screen (the
+  menu's "ציר זמן" without a touchscreen): dark cards with a stripe in the
   kind's colour, side by side when events overlap. Short events make the whole scale taller, so
   that their name fits (`build()`). A card's text is wrapped once, when it is first drawn, and
   stays on the screen while the card's top scrolls off. It scrolls like `SectionView`. A tap opens
