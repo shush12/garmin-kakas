@@ -1,5 +1,4 @@
-// What the watch keeps: the server URL (a build-time property), the pairing token and the
-// last summary, plus the little clock helpers the glance and the page share. What only the app
+// What the watch keeps: the last summary, plus the little clock helpers the glance and the page share. What only the app
 // uses is in Saved, since the glance loads all of this file and has little memory.
 import Toybox.Application;
 import Toybox.Background;
@@ -12,44 +11,9 @@ import Toybox.Time.Gregorian;
 module Store {
     const REFRESH = 15;     // minutes between background runs, unless set to fetch less often
 
-    function server() as String {
-        var url = Application.Properties.getValue("ServerUrl");
-        if (!(url instanceof String)) { return ""; }
-        // A watch that had the app before keeps the saved value, not the new default in
-        // properties.xml. The old address no longer exists.
-        if (url.find("phototakeoutfix") != null) { return "https://kakas-mcp.doronm.workers.dev"; }
-        return url;
-    }
-
-    function configured() as Boolean {
-        if (Mode.DIRECT) {
-            return Mode.URL.length() > 8;
-        }
-        var s = server();
-        return s.length() > 8 && s.find("REPLACE-ME") == null;
-    }
-
-    // Has a way to get data: the direct build its own login, else a pairing.
+    // Is the user signed in?
     function linked() as Boolean {
-        return Mode.DIRECT ? Login.linked() : token() != null;
-    }
-
-    function token() as String? {
-        var t = Application.Storage.getValue("token");
-        if (t instanceof String) { return t; }
-        // One from the cable installer that the app has not opened to take yet (the glance and
-        // the background run before it does).
-        var p = Application.Properties.getValue("PairToken");
-        return p instanceof String && p.length() > 0 ? p : null;
-    }
-
-    function setToken(t as String?) as Void {
-        if (t == null) {
-            Application.Storage.deleteValue("token");
-            forget();
-        } else {
-            Application.Storage.setValue("token", t);
-        }
+        return Login.linked();
     }
 
     // The summary is kept in parts, because the glance and the background have only
@@ -82,7 +46,7 @@ module Store {
         return g instanceof Dictionary ? g : null;
     }
 
-    // A summary from the server. Neither save loads the full one: the background could not.
+    // A new summary. Neither save loads the full one: the background could not.
     function save(d as Dictionary, lite as Boolean) as Void {
         drop();
         Application.Storage.setValue("got", Time.now().value());    // for Alerts.untilFetch()
@@ -159,7 +123,7 @@ module Store {
             var f = i < fresh.size() ? fresh[i] as Array : null;
             while (j < old.size() && (f == null || minutes((old[j] as Array)[0]) <= minutes(f[0]))) {
                 var o = old[j] as Array;
-                // The server counts one that ends after midnight as over, and leaves it out.
+                // The site counts one that ends after midnight as over, and leaves it out.
                 if ((isOver(o, now) || end(o) == 1440) && find(fresh, o) < 0) {
                     out.add(o);
                 }
@@ -200,7 +164,7 @@ module Store {
 
     // ---------- settings, kept on the watch (the settings menu) ----------
 
-    // Minutes between fetches from the server, to save battery: 15 (unless set), 30, 60 or 180.
+    // Minutes between fetches, to save battery: 15 (unless set), 30, 60 or 180.
     // 0 is only by hand: nothing fetches until the user asks, not even opening the app.
     function every() as Number {
         var v = Application.Storage.getValue("sEvery");
@@ -223,7 +187,7 @@ module Store {
         return Application.Storage.getValue("sBrief") != false;
     }
 
-    // A break, a meal or prayers (the kind, ev[4], is from the server).
+    // A break, a meal or prayers (the kind, ev[4], is from Direct).
     function filler(e as Array) as Boolean {
         return e.size() > 4 && ("b".equals(e[4]) || "m".equals(e[4]));
     }

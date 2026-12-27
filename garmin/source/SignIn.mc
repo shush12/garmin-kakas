@@ -1,4 +1,4 @@
-// Signing in to the direct build. The watch asks Garmin Connect to show the site's own Google
+// Signing in. The watch asks Garmin Connect to show the site's own Google
 // sign-in on the phone. The site may only send people back to kakas.org, so it goes to a plain
 // image there, which Garmin Connect catches, and gives the watch the one-time code in its address.
 // The code is worth nothing without the verifier, which never leaves the watch until it trades the
@@ -12,7 +12,7 @@ import Toybox.StringUtil;
 import Toybox.Time;
 
 module SignIn {
-    const RETURN = "https://kakas.org/kks-logo.png";    // the server's PASTE_RETURN
+    const RETURN = "https://kakas.org/kks-logo.png";
     const KEEP = 600;       // seconds a verifier is used for: the user may close the app meanwhile
 
     var _in = null;
@@ -49,7 +49,7 @@ module SignIn {
             :toRepresentation => StringUtil.REPRESENTATION_BYTE_ARRAY
         }) as ByteArray);
         Communications.makeOAuthRequest(
-            Mode.URL + "/auth/v1/authorize",
+            Site.URL + "/auth/v1/authorize",
             { "provider" => "google", "redirect_to" => RETURN, "code_challenge" => text(hash.digest()), "code_challenge_method" => "s256" },
             RETURN,
             Communications.OAUTH_RESULT_TYPE_URL,
@@ -81,9 +81,9 @@ module SignIn {
         var s = Application.Storage;
         var access = s.getValue("access");
         if (access instanceof String && Store.online()) {
-            Communications.makeWebRequest(Mode.URL + "/auth/v1/logout?scope=local", {}, {
+            Communications.makeWebRequest(Site.URL + "/auth/v1/logout?scope=local", {}, {
                 :method => Communications.HTTP_REQUEST_METHOD_POST,
-                :headers => { "apikey" => Mode.ANON, "Authorization" => "Bearer " + access, "Content-Type" => Communications.REQUEST_CONTENT_TYPE_JSON },
+                :headers => { "apikey" => Site.ANON, "Authorization" => "Bearer " + access, "Content-Type" => Communications.REQUEST_CONTENT_TYPE_JSON },
                 :responseType => Communications.HTTP_RESPONSE_CONTENT_TYPE_JSON
             }, (_in as SignInAnswer).method(:onOut));
         }
@@ -116,11 +116,11 @@ class SignInAnswer {
         SignIn._busy = true;
         _view.signIn("מתחבר…");
         Communications.makeWebRequest(
-            Mode.URL + "/auth/v1/token?grant_type=pkce",
+            Site.URL + "/auth/v1/token?grant_type=pkce",
             { "auth_code" => code, "code_verifier" => kept[0] },
             {
                 :method => Communications.HTTP_REQUEST_METHOD_POST,
-                :headers => { "apikey" => Mode.ANON, "Content-Type" => Communications.REQUEST_CONTENT_TYPE_JSON },
+                :headers => { "apikey" => Site.ANON, "Content-Type" => Communications.REQUEST_CONTENT_TYPE_JSON },
                 :responseType => Communications.HTTP_RESPONSE_CONTENT_TYPE_JSON
             },
             method(:onSession)
@@ -135,9 +135,6 @@ class SignInAnswer {
             var was = s.getValue("uid");
             if (was == null || !(user instanceof Dictionary) || !(was as Object).equals(user["id"])) {
                 Session.forgetAccount();        // nothing from another account
-            }
-            if (Mode.SEED.length() > 0) {
-                s.setValue("seedUsed", Mode.SEED);
             }
             Session.keep(data);
             s.deleteValue("pkce");

@@ -1,7 +1,6 @@
-// The roll call in the direct build: takes what the watch changed (Roll.queue()), writes it to the
-// site's roll call tables as the user, and answers as the server's /watch/rollcall does. The rules
-// are those of server/src/rollcall.ts: applying the same changes twice changes nothing, and marks
-// older than a newer count on the site are dropped. Keep the two in step.
+// The roll call's side of the site: takes what the watch changed (Roll.queue()), writes it to the
+// site's roll call tables as the user, and answers with the list as it is now (view()). Applying the
+// same changes twice changes nothing, and marks older than a newer count on the site are dropped.
 //
 // The watch has no PATCH, and its requests hold one JSON object. So a row is changed by an upsert
 // (POST with Prefer: resolution=merge-duplicates), one row in each request. An upsert needs the
@@ -111,7 +110,7 @@ class DirectRoll extends DirectBase {
     }
 
     private function known(user as Dictionary) as Void {
-        if (user.get("ok") != 1) {
+        if (user.get("ok") != 1 || "".equals(user.get("team"))) {
             end(200, { "no" => 1 });
             return;
         }
@@ -119,7 +118,9 @@ class DirectRoll extends DirectBase {
         _company = user.get("co") as String;
         _team = Communications.encodeURL(user.get("team") as String);
         var b = RollKept.base;
-        if (b != null && changed() && (_q.get("f") as Array).size() == 0 && b.get("of").equals(_company + _team)
+        // Not for a reason: its row is sent whole, with whether they are here, which someone else may
+        // have changed since.
+        if (b != null && changed() && (_q.get("f") as Array).size() == 0 && (_q.get("r") as Dictionary).size() == 0 && b.get("of").equals(_company + _team)
             && Time.now().value() - (b.get("t") as Number) < READ) {
             _rows = b.get("rows") as Array<Dictionary>;
             _setting = b.get("id");
@@ -267,8 +268,8 @@ class DirectRoll extends DirectBase {
             if (list(data).size() > 0) {
                 var s = list(data)[0];
                 _setting = s.get("id");
-                _started = seconds(s.get("count_started_at"));
-                _ended = seconds(s.get("count_finished_at"));
+                _started = Times.seconds(s.get("count_started_at"));
+                _ended = Times.seconds(s.get("count_finished_at"));
                 if (s.get("auto_clear_minutes") instanceof Number) {
                     _minutes = s.get("auto_clear_minutes") as Number;
                 }
@@ -276,7 +277,7 @@ class DirectRoll extends DirectBase {
         } else if (what == LOGS) {
             _logs = [];
             for (var j = 0; j < list(data).size(); j++) {
-                _logs.add(seconds(list(data)[j].get("finished_at")));
+                _logs.add(Times.seconds(list(data)[j].get("finished_at")));
             }
         } else if (what == MEMBER) {
             var why = reason(_rows[i], _q.get("r") as Dictionary, Time.now().value());
@@ -301,7 +302,7 @@ class DirectRoll extends DirectBase {
         return true;
     }
 
-    // ---------- what to write (the server's RollCall.apply()) ----------
+    // ---------- what to write ----------
 
     private function expired(now as Number) as Boolean {
         return _ended != 0 && _ended + _minutes * 60 <= now;
@@ -517,7 +518,7 @@ class DirectRoll extends DirectBase {
         if (prefer != null) {
             h.put("Prefer", prefer);
         }
-        Communications.makeWebRequest(Mode.URL + path, body,
+        Communications.makeWebRequest(Site.URL + path, body,
             { :method => how, :headers => h, :responseType => Communications.HTTP_RESPONSE_CONTENT_TYPE_JSON, :context => context },
             method(:onAnswer));
     }
@@ -579,7 +580,7 @@ class DirectRoll extends DirectBase {
         Application.Storage.setValue("rcn", { "t" => Time.now().value(), "u" => names } as Dictionary<String, Application.PropertyValueType>);
     }
 
-    // ---------- the answer (the server's RollCall.view()) ----------
+    // ---------- the answer ----------
 
     private function view() as Void {
         var now = Time.now().value();
@@ -644,22 +645,6 @@ class DirectRoll extends DirectBase {
 
     // ---------- times: seconds since 1970 here, "2026-12-27T08:30:00+00:00" (UTC) on the site ----------
 
-    private function seconds(v) as Number {
-        if (!(v instanceof String) || (v as String).length() < 19) {
-            return 0;
-        }
-        var s = v as String;
-        return Gregorian.moment({
-            :year => part(s, 0, 4), :month => part(s, 5, 7), :day => part(s, 8, 10),
-            :hour => part(s, 11, 13), :minute => part(s, 14, 16), :second => part(s, 17, 19)
-        }).value();
-    }
-
-    private function part(s as String, from as Number, to as Number) as Number {
-        var n = s.substring(from, to).toNumber();
-        return n == null ? 0 : n;
-    }
-
     private function iso(at as Number) as String {
         var i = Gregorian.utcInfo(new Time.Moment(at), Time.FORMAT_SHORT);
         return Lang.format("$1$-$2$-$3$T$4$:$5$:$6$Z", [
@@ -673,4 +658,24 @@ module RollKept {
     var synced = 0;                 // when the site last brought the list up to date for us
     var base = null as Dictionary?; // the list as last read from the site, with what was written since
     var again = false;              // names came: the list on the screen is worth asking for again
+}
+
+// The site's times: "2026-12-27T08:30:00+00:00" (UTC) there, seconds since 1970 here.
+(:background)
+module Times {
+    function seconds(v) as Number {
+        if (!(v instanceof String) || (v as String).length() < 19) {
+            return 0;
+        }
+        var s = v as String;
+        return Gregorian.moment({
+            :year => part(s, 0, 4), :month => part(s, 5, 7), :day => part(s, 8, 10),
+            :hour => part(s, 11, 13), :minute => part(s, 14, 16), :second => part(s, 17, 19)
+        }).value();
+    }
+
+    function part(s as String, from as Number, to as Number) as Number {
+        var n = s.substring(from, to).toNumber();
+        return n == null ? 0 : n;
+    }
 }

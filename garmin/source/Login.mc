@@ -1,5 +1,5 @@
-// The direct build's login: a session of kakas.org's Supabase that belongs to this watch alone. It
-// starts with a sign-in on the phone (SignIn.mc), or with a token compiled in by tools/direct.mjs.
+// The login: a session of kakas.org's Supabase that belongs to this watch alone. It starts with a
+// sign-in on the phone (SignIn.mc).
 //
 // In Storage: "refresh" (single use: each refresh brings the next one), "access" and "accessExp",
 // "uid", "rtLock" (when a refresh was sent) and "rtDead" (the site refused the token).
@@ -7,21 +7,12 @@ import Toybox.Application;
 import Toybox.Communications;
 import Toybox.Lang;
 import Toybox.PersistedContent;
-import Toybox.System;
 import Toybox.Time;
 
 (:background, :glance)
 module Login {
     function linked() as Boolean {
-        if (Mode.TEST_ACCESS.length() > 0 || newSeed()) {
-            return true;
-        }
         return Application.Storage.getValue("refresh") != null && Application.Storage.getValue("rtDead") != true;
-    }
-
-    // A compiled-in token that was not used yet.
-    function newSeed() as Boolean {
-        return Mode.SEED.length() > 0 && !Mode.SEED.equals(Application.Storage.getValue("seedUsed"));
     }
 }
 
@@ -34,15 +25,8 @@ module Session {
 
     function fresh() as Boolean {
         var s = Application.Storage;
-        if (Mode.TEST_ACCESS.length() > 0) {
-            // A simulator test build: a borrowed short-lived access token, so no real login is used up.
-            s.setValue("access", Mode.TEST_ACCESS);
-            s.setValue("accessExp", Time.now().value() + 3000);
-            s.setValue("uid", Mode.TEST_UID);
-            return true;
-        }
         var exp = s.getValue("accessExp");
-        return !Login.newSeed() && s.getValue("access") != null && s.getValue("uid") instanceof String
+        return s.getValue("access") != null && s.getValue("uid") instanceof String
             && exp instanceof Number && Time.now().value() <= exp - 120;
     }
 
@@ -110,14 +94,6 @@ class Refresh {
 
     private function token() as String? {
         var s = Application.Storage;
-        if (Login.newSeed()) {
-            s.setValue("refresh", Mode.SEED);
-            s.setValue("seedUsed", Mode.SEED);
-            s.deleteValue("access");
-            s.deleteValue("rtDead");
-            s.deleteValue("rtLock");
-            Session.forgetAccount();                    // nothing from an earlier login
-        }
         var t = s.getValue("refresh");
         return s.getValue("rtDead") != true && t instanceof String ? t : null;
     }
@@ -136,11 +112,11 @@ class Refresh {
         }
         Application.Storage.setValue("rtLock", now);
         Communications.makeWebRequest(
-            Mode.URL + "/auth/v1/token?grant_type=refresh_token",
+            Site.URL + "/auth/v1/token?grant_type=refresh_token",
             { "refresh_token" => rt },
             {
                 :method => Communications.HTTP_REQUEST_METHOD_POST,
-                :headers => { "apikey" => Mode.ANON, "Content-Type" => Communications.REQUEST_CONTENT_TYPE_JSON },
+                :headers => { "apikey" => Site.ANON, "Content-Type" => Communications.REQUEST_CONTENT_TYPE_JSON },
                 :responseType => Communications.HTTP_RESPONSE_CONTENT_TYPE_JSON
             },
             method(:onAnswer)
@@ -205,7 +181,7 @@ class DirectBase {
     }
 
     protected function auth() as Dictionary {
-        var h = { "apikey" => Mode.ANON, "Authorization" => "Bearer " + Application.Storage.getValue("access") };
+        var h = { "apikey" => Site.ANON, "Authorization" => "Bearer " + Application.Storage.getValue("access") };
         // The site sends the active company on every REST call, and its policies read it.
         if (_company.length() > 0) {
             h.put("x-acting-company", _company);
@@ -219,7 +195,7 @@ class DirectBase {
         since = Time.now().value();
         var h = auth();
         h.put("Accept", one ? "application/vnd.pgrst.object+json" : "application/json");
-        Communications.makeWebRequest(Mode.URL + "/rest/v1/" + path, null,
+        Communications.makeWebRequest(Site.URL + "/rest/v1/" + path, null,
             { :method => Communications.HTTP_REQUEST_METHOD_GET, :headers => h, :responseType => Communications.HTTP_RESPONSE_CONTENT_TYPE_JSON },
             cb);
     }
@@ -231,14 +207,14 @@ class DirectBase {
         if (prefer != null) {
             h.put("Prefer", prefer);
         }
-        Communications.makeWebRequest(Mode.URL + path, body,
+        Communications.makeWebRequest(Site.URL + path, body,
             { :method => Communications.HTTP_REQUEST_METHOD_POST, :headers => h, :responseType => Communications.HTTP_RESPONSE_CONTENT_TYPE_JSON },
             cb);
     }
 
     // A 401 on data means the access token was refused: get a new one once, and start over.
     protected function refusedToken(code as Number) as Boolean {
-        if (code == 401 && !_retried && Mode.TEST_ACCESS.length() == 0) {
+        if (code == 401 && !_retried) {
             _retried = true;
             Application.Storage.deleteValue("access");
             Session.renew(self);
@@ -267,8 +243,8 @@ class DirectBase {
         get("users?select=" + (all ? "*" : "id,company_id,team,role,permissions_role,position,display_name") + "&id=eq." + uid(), true, cb);
     }
 
-    // Keeps what the roll call needs of it. "ok": the site's rule for who may count (the server's
-    // mayCount()): course staff only look, and there has to be a team to count.
+    // Keeps what the roll call needs of it. "ok": the site's rule for who may count (course staff only
+    // look). "all": the company commander's deputies, who see every team (Company.mc).
     protected function keepMe(d as Dictionary) as Dictionary {
         var team = d["team"];
         var name = d["display_name"] instanceof String ? d["display_name"] : d["full_name"];
@@ -281,7 +257,8 @@ class DirectBase {
             "team" => team instanceof String ? team : "",
             "name" => name instanceof String ? name : "",
             "cmd" => "platoon_commander".equals(d["position"]) ? 1 : 0,
-            "ok" => may && team instanceof String && (team as String).length() > 0 ? 1 : 0
+            "all" => ["samap", "samsap"].indexOf(d["position"]) >= 0 ? 1 : 0,
+            "ok" => may && d["company_id"] instanceof String ? 1 : 0
         };
         Application.Storage.setValue("rme", user as Dictionary<String, Application.PropertyValueType>);
         return user;

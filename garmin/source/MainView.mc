@@ -1,7 +1,7 @@
-// The app's first screen: pairing while the watch has no token, else the home screen, which
+// The app's first screen: signing in while the watch has no login, else the home screen, which
 // HomeView draws: the event on now (or next), which opens the day's schedule (ScheduleView),
 // what is open, and messages, which open their own screens (SectionView).
-// This view also does the talking to the server: the summary, pairing and unpairing. All of it
+// This view also starts the fetching of the summary, and signing in and out. All of it
 // goes through the phone's Bluetooth, which comes and goes, so nothing waits for it: the
 // screens always draw what is saved, and tick() tries again and gives up on what got stuck.
 import Toybox.Application;
@@ -10,7 +10,6 @@ import Toybox.Background;
 import Toybox.Communications;
 import Toybox.Graphics;
 import Toybox.Lang;
-import Toybox.Math;
 import Toybox.PersistedContent;
 import Toybox.System;
 import Toybox.Time;
@@ -34,7 +33,7 @@ module Ui {
     var width = 0;
     var height = 0;
 
-    // An event's colour by its kind (ev[4], from the server's kind()).
+    // An event's colour by its kind (ev[4], from Direct's kind()).
     function kindColor(e as Array) as Number {
         var k = e.size() > 4 ? e[4] : null;
         if ("a".equals(k)) { return 0x3B82F6; }   // academy
@@ -127,24 +126,22 @@ module Ui {
 }
 
 class MainView extends WatchUi.View {
-    private const STUCK = 40;       // seconds to wait for an answer before giving up on it
+    private const STUCK = 60;       // seconds to wait for an answer before giving up on it
     private const FRESH = 300;      // seconds between fetches while the app stays open (see fresh())
 
     private var _status = null;  // a problem, or "loading"
     private var _short = null;   // the same in a word or two, for the top of the home screen
-    private var _pair = null;    // the server's answer to pair/start
-    private var _timer = null;
+    private var _pair = null;    // while the user has to sign in: "note", how that is going
     private var _busy = false;   // a request is out, since _since
     private var _since = 0;
     private var _asked = false;  // the user asked for this fetch: show it, and what comes of it
-    private var _lite = false;   // the full summary was too much for the watch: ask for the small one
     private var _next = 0;       // when to fetch (or pair) again (seconds)
     private var _fails = 0;      // in a row
     private var _online = true;
     private var _minute = -1;    // the one on the screen
     private var _focus = 0;      // the part picked with the buttons
     private var _home as Home;
-    private var _direct = null;  // the direct build's fetch (Direct.mc) while it runs
+    private var _direct = null;  // the fetch (Direct.mc) while it runs
     private var _was = null;     // the summary before it
     private var _clock = null;
     private var _frame as Frame = new Frame();
@@ -164,19 +161,12 @@ class MainView extends WatchUi.View {
             _clock = new Timer.Timer();
             _clock.start(method(:tick), 3000, true);
         }
-        if (!Store.configured()) {
-            _status = "צריך להגדיר כתובת שרת (ServerUrl) לפני הבנייה";
-            return;
-        }
         tick();     // on opening, fetches; later only if it is time to
         _shown = System.getTimer();
     }
 
     function onHide() as Void {
         _shown = 0;
-        if (_pair == null) {
-            stopTimer();
-        }
     }
 
     // Every few seconds: redraws when the minute changes (not more: a redraw costs battery),
@@ -185,6 +175,7 @@ class MainView extends WatchUi.View {
     function tick() as Void {
         if (_pair == null) {
             Roll.tick(self);
+            Company.tick();
         }
         var now = Time.now().value();
         var minute = Store.nowMinutes();
@@ -194,16 +185,11 @@ class MainView extends WatchUi.View {
         }
         prepare();
         if (_busy) {
-            if (Mode.DIRECT) {
-                // Many requests, so the time is each one's. They are not cancelled: one may
-                // bring a new login.
-                if (_direct != null && now - (_direct as Direct).since > 60) {
-                    (_direct as Direct).dead = true;
-                    onDirect("הקקסיה לא ענתה בזמן. נסו שוב.");
-                }
-            } else if (now - _since > STUCK) {
-                cancel();
-                failed(Communications.NETWORK_REQUEST_TIMED_OUT);
+            // Many requests, so the time is each one's. They are not cancelled: one may bring a
+            // new login.
+            if (_direct != null && now - (_direct as Direct).since > STUCK) {
+                (_direct as Direct).dead = true;
+                onDirect("הקקסיה לא ענתה בזמן. נסו שוב.");
             }
             return;
         }
@@ -218,7 +204,7 @@ class MainView extends WatchUi.View {
             _fails = 0;
         }
         _online = online;
-        if (_pair != null || now < _next || !Store.configured()) {
+        if (_pair != null || now < _next) {
             return;
         }
         if (Store.every() == 0 && Store.linked()) {
@@ -237,12 +223,12 @@ class MainView extends WatchUi.View {
             return;
         }
         if (Store.linked()) {
-            // The direct build's many requests would keep a roll call waiting.
-            if (!Mode.DIRECT || Saved.summary() == null || (Roll.menu == null && !Roll._busy)) {
+            // Its many requests would keep a roll call waiting.
+            if (Saved.summary() == null || (Roll.menu == null && !Roll._busy && Company.menu == null)) {
                 fetch();
             }
         } else {
-            startPairing();
+            startSignIn();
         }
     }
 
@@ -269,9 +255,9 @@ class MainView extends WatchUi.View {
 
     // ---------- network ----------
 
-    // The user asks for new data, or to try pairing again.
+    // The user asks for new data, or to try signing in again.
     function refresh() as Void {
-        if (!Store.configured() || (_busy && _asked)) {
+        if (_busy && _asked) {
             return;
         }
         _asked = true;
@@ -285,74 +271,25 @@ class MainView extends WatchUi.View {
         } else if (Store.linked()) {
             fetch();
         } else {
-            startPairing();
+            startSignIn();
         }
     }
 
-    // Gives up on every request that is out. Also for the roll call, whose requests are its own.
-    function cancel() as Void {
-        Communications.cancelAllRequests();
-        _busy = false;
-    }
-
-    private function wait() as Void {
+    private function fetch() as Void {
         _busy = true;
         _since = Time.now().value();
-    }
-
-    private function fetch() as Void {
-        wait();
         if (Saved.summary() == null) {
             _status = "טוען…";
         }
         if (_asked || Saved.summary() == null) {
             WatchUi.requestUpdate();
         }
-        if (Mode.DIRECT) {
-            _was = Saved.summary();
-            _direct = new Direct(false, method(:onDirect));
-            (_direct as Direct).start();
-            return;
-        }
-        Communications.makeWebRequest(
-            Store.server() + "/watch/summary",
-            _lite ? { "lite" => "1", "next" => "1" } : null,
-            {
-                :method => Communications.HTTP_REQUEST_METHOD_GET,
-                :headers => { "Authorization" => "Bearer " + Store.token() },
-                :responseType => Communications.HTTP_RESPONSE_CONTENT_TYPE_JSON
-            },
-            method(:onSummary)
-        );
+        _was = Saved.summary();
+        _direct = new Direct(false, method(:onDirect));
+        (_direct as Direct).start();
     }
 
-    function onSummary(code as Number, data as Dictionary or String or ByteArray or PersistedContent.Iterator or Null) as Void {
-        if (code == Communications.REQUEST_CANCELLED || !Store.linked()) {
-            return;     // given up on, or the watch was disconnected meanwhile
-        }
-        _busy = false;
-        if (code == 200 && data instanceof Dictionary) {
-            // Rebuilds the open screens only if there is news, so a message being read stays
-            // open and the schedule stays where it was.
-            var news = !same(data, Saved.summary());
-            if (Saved.keep(data, _lite, news)) {
-                Alerts.scheduleNext();
-            }
-            succeeded(news);
-        } else if (code == 401) {
-            _asked = false;
-            Store.setToken(null);
-            changed();
-            startPairing();
-        } else if (!_lite && (code == Communications.NETWORK_RESPONSE_TOO_LARGE || code == Communications.NETWORK_RESPONSE_OUT_OF_MEMORY)) {
-            _lite = true;
-            fetch();
-        } else {
-            failed(code);
-        }
-    }
-
-    // The direct build's fetch is done: Direct saved the summary itself.
+    // The fetch is done: Direct saved the summary itself.
     function onDirect(err as String?) as Void {
         _busy = false;
         _direct = null;
@@ -363,7 +300,7 @@ class MainView extends WatchUi.View {
         } else if (!Store.linked()) {
             _asked = false;         // the site ended the login
             changed();
-            startPairing();
+            startSignIn();
         } else {
             failed(err);
         }
@@ -433,8 +370,7 @@ class MainView extends WatchUi.View {
         return a == null ? b == null : (b != null && a.equals(b));
     }
 
-    // The direct build: a sign-in on the phone (SignIn.mc) in place of pairing. `note` says how it
-    // is going.
+    // The user has to sign in on the phone (SignIn.mc). `note` says how it is going.
     function signIn(note as String?) as Void {
         _busy = false;
         _asked = false;
@@ -454,142 +390,34 @@ class MainView extends WatchUi.View {
         refresh();
     }
 
-    function startPairing() as Void {
-        if (Mode.DIRECT) {
-            Roll.unsure();
+    private function startSignIn() as Void {
+        Roll.unsure();      // it may be another account now
+        signIn(null);
+        SignIn.send(false);
+    }
+
+    // Asks for the sign-in on the phone again.
+    private function sendLink() as Void {
+        if (Store.online()) {
             signIn(null);
-            SignIn.send(false);
-            return;
-        }
-        stopTimer();
-        _pair = null;
-        Roll.unsure();      // it may be paired with another account now
-        _status = "מתחבר לשרת…";
-        wait();
-        WatchUi.requestUpdate();
-        Communications.makeWebRequest(
-            Store.server() + "/watch/pair/start",
-            {},
-            {
-                :method => Communications.HTTP_REQUEST_METHOD_POST,
-                :headers => { "Content-Type" => Communications.REQUEST_CONTENT_TYPE_JSON },
-                :responseType => Communications.HTTP_RESPONSE_CONTENT_TYPE_JSON
-            },
-            method(:onPairStart)
-        );
-    }
-
-    function onPairStart(code as Number, data as Dictionary or String or ByteArray or PersistedContent.Iterator or Null) as Void {
-        if (code == Communications.REQUEST_CANCELLED) {
-            return;
-        }
-        _busy = false;
-        _asked = false;
-        if (code == 200 && data instanceof Dictionary) {
-            _pair = data;
-            _status = null;
-            _short = null;
-            _fails = 0;
-            _timer = new Timer.Timer();
-            _timer.start(method(:poll), 5000, true);
-            sendLink();
+            SignIn.send(true);
         } else {
-            failed(code);   // tick() tries again
-        }
-        WatchUi.requestUpdate();
-    }
-
-    function poll() as Void {
-        if (_pair == null || _busy || !Store.online()) {
-            return;
-        }
-        wait();
-        Communications.makeWebRequest(
-            Store.server() + "/watch/pair/poll",
-            { "device_code" => _pair.get("device_code") },
-            {
-                :method => Communications.HTTP_REQUEST_METHOD_POST,
-                :headers => { "Content-Type" => Communications.REQUEST_CONTENT_TYPE_JSON },
-                :responseType => Communications.HTTP_RESPONSE_CONTENT_TYPE_JSON
-            },
-            method(:onPoll)
-        );
-    }
-
-    function onPoll(code as Number, data as Dictionary or String or ByteArray or PersistedContent.Iterator or Null) as Void {
-        if (code == Communications.REQUEST_CANCELLED || _pair == null) {
-            return;
-        }
-        _busy = false;
-        if (code == 200 && data instanceof Dictionary && data.get("token") instanceof String) {
-            stopTimer();
-            _pair = null;
-            Store.setToken(data.get("token") as String);
-            Alerts.scheduleNext();
-            if (Attention has :vibrate) {
-                Attention.vibrate([new Attention.VibeProfile(60, 250)]);
-            }
-            refresh();
-        } else if (code == 404) {
-            startPairing(); // the code expired: show a new one
-        }
-        // 202: not linked yet. Anything else: try again on the next tick.
-    }
-
-    // Opens the pairing page on the phone, with the code filled in (through Garmin Connect,
-    // which shows a notification there). A browser already signed in pairs in one tap.
-    function sendLink() as Void {
-        if (Mode.DIRECT) {
-            if (Store.online()) {
-                signIn(null);
-                SignIn.send(true);
-            } else {
-                signIn("אין חיבור לטלפון.");
-            }
-            return;
-        }
-        var code = _pair != null ? _pair.get("user_code") : null;
-        if (code instanceof String) {
-            Communications.openWebPage(Store.server() + "/w", { "pair" => code }, null);
+            signIn("אין חיבור לטלפון.");
         }
     }
 
     function unpair() as Void {
-        var t = Store.token();
-        Communications.cancelAllRequests();     // an answer to the old pairing must not be saved
+        Communications.cancelAllRequests();     // an answer to the old login must not be saved
         _busy = false;
-        if (Mode.DIRECT) {
-            if (_direct != null) {
-                (_direct as Direct).dead = true;
-            }
-            SignIn.out();
-        } else if (t != null && Store.configured()) {
-            Communications.makeWebRequest(
-                Store.server() + "/watch/unpair",
-                {},
-                {
-                    :method => Communications.HTTP_REQUEST_METHOD_POST,
-                    :headers => { "Authorization" => "Bearer " + t, "Content-Type" => Communications.REQUEST_CONTENT_TYPE_JSON },
-                    :responseType => Communications.HTTP_RESPONSE_CONTENT_TYPE_JSON
-                },
-                method(:onUnpaired)
-            );
+        if (_direct != null) {
+            (_direct as Direct).dead = true;
         }
-        Store.setToken(null);
+        SignIn.out();
+        Store.forget();
         Roll.forget();
         Background.deleteTemporalEvent();
         _focus = 0;
-        startPairing();
-    }
-
-    function onUnpaired(code as Number, data as Dictionary or String or ByteArray or PersistedContent.Iterator or Null) as Void {
-    }
-
-    private function stopTimer() as Void {
-        if (_timer != null) {
-            _timer.stop();
-            _timer = null;
-        }
+        startSignIn();
     }
 
     private function errorText(code) as String {
@@ -597,7 +425,7 @@ class MainView extends WatchUi.View {
             return "אין חיבור לטלפון. בדקו שאפליקציית Garmin Connect פתוחה ושה-Bluetooth פעיל.";
         }
         if (code == Communications.NETWORK_REQUEST_TIMED_OUT || code == Communications.BLE_HOST_TIMEOUT) {
-            return "השרת לא ענה בזמן. נסו שוב.";
+            return "הקקסיה לא ענתה בזמן. נסו שוב.";
         }
         if (code instanceof Number && code >= 500) {
             return "הקקסיה לא זמינה כרגע (" + code + ").";
@@ -621,7 +449,7 @@ class MainView extends WatchUi.View {
 
     function open(i as Number) as Void {
         if (_pair != null) {
-            sendLink(); // on the pairing screen, a tap sends the link again
+            sendLink(); // on the sign-in screen, a tap asks for it the link again
             return;
         }
         if (!ready()) {
@@ -661,7 +489,7 @@ class MainView extends WatchUi.View {
         }
         blank(dc);
         if (_pair != null) {
-            drawPairing(dc);
+            drawSignIn(dc);
         } else {
             drawHome(dc);
         }
@@ -718,7 +546,7 @@ class MainView extends WatchUi.View {
             if (_status != null) {
                 var lines = Rtl.wrap(dc, _status, Ui.fs, k * 300 / 454);
                 var y = cy - lines.size() * 19 + 19;
-                dc.setColor((_status.equals("טוען…") || _status.equals("מתחבר לשרת…")) ? Graphics.COLOR_LT_GRAY : Ui.WARN, Graphics.COLOR_TRANSPARENT);
+                dc.setColor((_status.equals("טוען…")) ? Graphics.COLOR_LT_GRAY : Ui.WARN, Graphics.COLOR_TRANSPARENT);
                 for (var i = 0; i < lines.size(); i++) {
                     dc.drawText(cx, y + i * 38, Ui.fs, lines[i], c);
                 }
@@ -739,52 +567,24 @@ class MainView extends WatchUi.View {
         return Store.old(sum) ? "עודכן " + sum.get("upd") : null;
     }
 
-    private function drawPairing(dc as Dc) as Void {
+    private function drawSignIn(dc as Dc) as Void {
         var cx = dc.getWidth() / 2;
         var k = dc.getHeight();          // laid out for 454 px, scaled to the screen
         var c = Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER;
         dc.setColor(Ui.ACCENT, Graphics.COLOR_TRANSPARENT);
         dc.drawText(cx, k * 80 / 454, Ui.fl, Rtl.fit(dc, "חיבור לקקסיה", Ui.fl, k * 300 / 454), c);
         dc.setColor(Graphics.COLOR_WHITE, Graphics.COLOR_TRANSPARENT);
-        if (Mode.DIRECT) {
-            var text = ["נשלחה הודעה לטלפון.", "פותחים אותה ומתחברים", "עם חשבון Google", "של הקקסיה."];
-            for (var i = 0; i < text.size(); i++) {
-                dc.drawText(cx, k * (155 + i * 40) / 454, Ui.fs, Rtl.fit(dc, text[i], Ui.fs, k * 390 / 454), c);
-            }
-            var note = _pair.get("note");
-            if (note instanceof String) {
-                dc.setColor(Ui.WARN, Graphics.COLOR_TRANSPARENT);
-                dc.drawText(cx, k * 326 / 454, Ui.fs, Rtl.fit(dc, note, Ui.fs, k * 370 / 454), c);
-            }
-            dc.setColor(Ui.ACCENT, Graphics.COLOR_TRANSPARENT);
-            dc.drawText(cx, k * 376 / 454, Ui.fs, Rtl.fit(dc, "לחיצה: שליחה שוב", Ui.fs, k * 280 / 454), c);
-            return;
+        var text = ["נשלחה הודעה לטלפון.", "פותחים אותה ומתחברים", "עם חשבון Google", "של הקקסיה."];
+        for (var i = 0; i < text.size(); i++) {
+            dc.drawText(cx, k * (155 + i * 40) / 454, Ui.fs, Rtl.fit(dc, text[i], Ui.fs, k * 390 / 454), c);
         }
-        dc.drawText(cx, k * 134 / 454, Ui.fs, Rtl.fit(dc, "נשלח קישור לטלפון.", Ui.fs, k * 340 / 454), c);
-        dc.drawText(cx, k * 170 / 454, Ui.fs, Rtl.fit(dc, "פותחים אותו ומאשרים.", Ui.fs, k * 380 / 454), c);
-        // The code on a dark card: the page shows it too, to check it is this watch.
-        var code = _pair.get("user_code") instanceof String ? _pair.get("user_code") as String : "";
-        var cw = dc.getTextWidthInPixels(code, Ui.xl()) + k * 40 / 454;
-        dc.setColor(Palette.CARD_FOCUS, Graphics.COLOR_TRANSPARENT);
-        dc.fillRoundedRectangle(cx - cw / 2, k * 205 / 454, cw, k * 66 / 454, k * 16 / 454);
-        dc.setColor(Graphics.COLOR_WHITE, Graphics.COLOR_TRANSPARENT);
-        dc.drawText(cx, k * 238 / 454, Ui.xl(), code, c);
-        // If the link does not arrive: the address, to type in the phone's browser.
-        dc.setColor(Graphics.COLOR_LT_GRAY, Graphics.COLOR_TRANSPARENT);
-        dc.drawText(cx, k * 302 / 454, Ui.fs, Rtl.fit(dc, "לא הגיע? בדפדפן בטלפון:", Ui.fs, k * 400 / 454), c);
-        var url = _pair.get("url") instanceof String ? _pair.get("url") as String : "";
-        var y = k * 336 / 454;
-        if (dc.getTextWidthInPixels(url, Ui.fs) > k * 380 / 454 && url.find(".") != null) {
-            // Too wide: break after the first dot.
-            var dot = url.find(".") as Number;
-            dc.drawText(cx, y, Ui.fs, url.substring(0, dot + 1), c);
-            y += k * 32 / 454;
-            dc.drawText(cx, y, Ui.fs, url.substring(dot + 1, url.length()), c);
-        } else {
-            dc.drawText(cx, y, Ui.fs, url, c);
+        var note = _pair.get("note");
+        if (note instanceof String) {
+            dc.setColor(Ui.WARN, Graphics.COLOR_TRANSPARENT);
+            dc.drawText(cx, k * 326 / 454, Ui.fs, Rtl.fit(dc, note, Ui.fs, k * 370 / 454), c);
         }
         dc.setColor(Ui.ACCENT, Graphics.COLOR_TRANSPARENT);
-        dc.drawText(cx, y + k * 40 / 454, Ui.fs, Rtl.fit(dc, "לחיצה: שליחה שוב", Ui.fs, k * 280 / 454), c);
+        dc.drawText(cx, k * 376 / 454, Ui.fs, Rtl.fit(dc, "לחיצה: שליחה שוב", Ui.fs, k * 280 / 454), c);
     }
 }
 
@@ -820,7 +620,7 @@ class MainDelegate extends WatchUi.BehaviorDelegate {
             var t = Days.open(true);
             WatchUi.pushView(t, new TimelineDelegate(t, _view, 1), WatchUi.SLIDE_LEFT);
         } else {
-            WatchUi.pushView(RollMenus.open(), new RollDelegate(false), WatchUi.SLIDE_RIGHT);
+            RollMenus.show(WatchUi.SLIDE_RIGHT, false);
         }
         return true;
     }
@@ -894,13 +694,17 @@ module HebMenu {
     function prefs(focus as Number) as WatchUi.CustomMenu {
         var lead = Store.alertLead();
         var every = Store.every();
-        var menu = make("הגדרות", [
+        var items = [
             [:alert, lead == 0 ? "התראה: כבויה" : "התראה: " + lead + " דק׳", null],
             [:skip, Store.skipOn() ? "הפסקות: מדלג" : "הפסקות: מציג", null],
             [:brief, Store.briefOn() ? "תדריך: פועל" : "תדריך: כבוי", null],
             [:prayers, Store.prayersHidden() ? "תפילות: מוסתרות" : "תפילות: מוצגות", null],
             [:every, "רענון: " + (every == 0 ? "ידני" : (every == 180 ? "3 שעות" : Store.span(every))), null]
-        ]);
+        ];
+        if (Company.choice()) {
+            items.add([:company, Company.on() ? "ממ\"יה: סמ\"פ" : "ממ\"יה: מ\"מ", null]);
+        }
+        var menu = make("הגדרות", items);
         menu.setFocus(focus);
         return menu;
     }
@@ -979,7 +783,7 @@ class KakasMenuDelegate extends WatchUi.Menu2InputDelegate {
     function onSelect(item as WatchUi.MenuItem) as Void {
         var id = item.getId();
         if (id == :roll) {
-            WatchUi.switchToView(RollMenus.open(), new RollDelegate(false), WatchUi.SLIDE_LEFT);
+            RollMenus.show(WatchUi.SLIDE_LEFT, true);
         } else if (id == :refresh) {
             WatchUi.popView(WatchUi.SLIDE_DOWN);
             _view.refresh();
@@ -993,6 +797,9 @@ class KakasMenuDelegate extends WatchUi.Menu2InputDelegate {
             WatchUi.switchToView(t, new TimelineDelegate(t, _view, _depth + 1), WatchUi.SLIDE_LEFT);
         } else if (id == :prefs) {
             WatchUi.switchToView(HebMenu.prefs(0), new KakasMenuDelegate(_view, _depth), WatchUi.SLIDE_LEFT);
+        } else if (id == :company) {
+            Company.change();
+            WatchUi.switchToView(HebMenu.prefs(5), new KakasMenuDelegate(_view, _depth), WatchUi.SLIDE_IMMEDIATE);
         } else if (id == :alert || id == :skip || id == :brief || id == :prayers || id == :every) {
             // Change it, then show the menu again with the new value.
             var s = Application.Storage;

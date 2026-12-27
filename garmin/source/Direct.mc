@@ -1,11 +1,10 @@
-// The direct build's data source: the watch reads kakas.org's Supabase itself, with its own login
-// (Login.mc), and builds the summary that server/src/watch.ts buildSummary() sends, with the same queries and rules, so
-// every screen works the same in both builds. Read-only. Keep the two in step.
+// Where the summary comes from: the watch reads kakas.org's Supabase itself, with its own login
+// (Login.mc), with the site's own queries and rules. Read-only.
 //
 // Requests, in order (the background's lite fetch skips those marked full):
 //   [token refresh, about once an hour]
 //   profile and my arrays                     users (+ course_array_member)
-//   my course's companies (full, then kept)   company            -> the server's sharedScope()
+//   my course's companies (full, then kept)   company            -> scope below
 //   schedules                                 company (+ daily_schedule, team_schedule, personal_schedule)
 //   [array schedules, if I am in an array]    array_schedule
 //   deadlines and logistics                   company (+ task_deadline, logistics_task_assignment)
@@ -93,7 +92,7 @@ class Direct extends DirectBase {
         get("company?select=id,course_id,variant", false, method(:onCompanies));
     }
 
-    // The server's sharedScope(): rows of my company, plus course-wide or array rows of the other
+    // What is shared with me: rows of my company, plus course-wide or array rows of the other
     // companies of my course (the site's rule for "my course").
     function onCompanies(code as Number, data as Dictionary or String or ByteArray or PersistedContent.Iterator or Null) as Void {
         if (!ok(code, data, true)) {
@@ -226,7 +225,7 @@ class Direct extends DirectBase {
         _out.put("dt", n);
         _out.put("dtl", dtl);
 
-        // Logistics, as the server sends them: by date, [DD.MM, HH:MM, title].
+        // Logistics: by date, [DD.MM, HH:MM, title].
         var lt = [] as Array;
         var la = d["logistics_task_assignment"];
         if (la instanceof Array) {
@@ -389,7 +388,7 @@ class Direct extends DirectBase {
         post("/rest/v1/rpc/my_mashov_progress", { "p_mashov_ids" => ids }, null, method(:onProgress));
     }
 
-    // Feedback forms I have not finished. If this fails, the count is left out (as on the server).
+    // Feedback forms I have not finished. If this fails, the count is left out.
     function onProgress(code as Number, data as Dictionary or String or ByteArray or PersistedContent.Iterator or Null) as Void {
         var list = data as Object;
         if (code == 200 && list instanceof Array) {
@@ -420,11 +419,11 @@ class Direct extends DirectBase {
         mayCount();
     }
 
-    // Whether the menu offers the roll call ("rc", as from the server). Asked last and by itself,
+    // Whether the menu offers the roll call ("rc"). Asked last and by itself,
     // so that a failure here costs nothing else.
     private function mayCount() as Void {
         var was = Application.Storage.getValue("rme");
-        if (was instanceof Dictionary && _company.equals(was.get("co")) && (_team != null ? _team : "").equals(was.get("team"))
+        if (was instanceof Dictionary && was.get("all") != null && _company.equals(was.get("co")) && (_team != null ? _team : "").equals(was.get("team"))
             && Time.now().value() - (was.get("t") as Number) < 3600) {
             offer(was);
             return;
@@ -458,10 +457,10 @@ class Direct extends DirectBase {
 
     // ---------- the summary's pieces ----------
 
-    // A day's events as the site shows them (the server's eventsFor()): my personal schedule for
+    // A day's events as the site shows them: my personal schedule for
     // the day, if it has a row, replaces the company's, team's and arrays'. Hidden ones dropped,
     // by start time, exact repeats dropped. [start, end, title, location, kind]. The lite list is
-    // the next events only (what is over is left out), as on the server.
+    // the next events only (what is over is left out).
     private function events(s as Dictionary, arrays as Array, date as String) as Array {
         var own = null;
         var ps = s["personal_schedule"];
@@ -499,7 +498,7 @@ class Direct extends DirectBase {
         return out.size() > max ? out.slice(0, max) : out;
     }
 
-    // The server's kind(): one letter from the category (see watch.ts).
+    // One letter from the site's category.
     private function kind(c) as String {
         if (!(c instanceof String)) {
             return "";
@@ -572,7 +571,7 @@ class Direct extends DirectBase {
         return res;
     }
 
-    // a < b, by character codes ("" first), like the server's localeCompare on these strings.
+    // a < b, by character codes ("" first).
     private function before(a as String, b as String) as Boolean {
         var x = a.toCharArray();
         var y = b.toCharArray();
@@ -613,7 +612,7 @@ class Direct extends DirectBase {
             "T" + (i.hour as Number).format("%02d") + ":" + (i.min as Number).format("%02d") + ":00";
     }
 
-    // The server's oneLine(plain(v), max): tags dropped, entities decoded (named and numeric),
+    // Text for the watch, on one line: tags dropped, entities decoded (named and numeric),
     // links as "(קישור)", emoji dropped, white space collapsed, an ellipsis if cut. Reads at most
     // SCAN characters, since per-character work is what trips the watchdog.
     private function line(v, max as Number) as String {

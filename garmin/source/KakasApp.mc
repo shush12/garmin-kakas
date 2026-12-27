@@ -1,14 +1,11 @@
 // Kakas for Garmin: a glance with the event now or next and what is open, and a home screen
 // (the event now or next, open items, messages), each part opening its own screen.
-// The data comes from the Kakas server (the Cloudflare Worker), which reads kakas.org as
-// the user; the watch only keeps its own pairing token and the last summary.
+// The watch reads kakas.org itself, as the user, who signs in on the phone (SignIn.mc).
 import Toybox.Application;
 import Toybox.Background;
-import Toybox.Communications;
 import Toybox.Lang;
 import Toybox.PersistedContent;
 import Toybox.System;
-import Toybox.Time;
 import Toybox.WatchUi;
 
 (:background, :glance)
@@ -27,14 +24,12 @@ class KakasApp extends Application.AppBase {
 
     (:typecheck([disableBackgroundCheck, disableGlanceCheck]))
     function getInitialView() as [Views] or [Views, InputDelegates] {
-        Saved.takeInstalled();
+        Application.Storage.deleteValue("token");    // an earlier version's
         Alerts.scheduleNext();
         Alerts.renewGlance();   // by hand, opening the app does not fetch
         var view = new MainView();
         _view = view;
-        if (Mode.DIRECT) {
-            SignIn.listen(view);
-        }
+        SignIn.listen(view);
         return [view, new MainDelegate(view)];
     }
 
@@ -87,28 +82,8 @@ class KakasService extends System.ServiceDelegate {
             Background.exit(null);
             return;
         }
-        if (Mode.DIRECT) {
-            // The direct build reads kakas.org itself (Direct.mc), today only.
-            // Simulator test builds fetch everything here, so the full fetch shows in the log.
-            _direct = new Direct(Mode.TEST_ACCESS.length() == 0, method(:onDirect));
-            (_direct as Direct).start();
-            return;
-        }
-        var t = Store.token();
-        if (t == null || !Store.configured()) {
-            Background.exit(null);
-            return;
-        }
-        Communications.makeWebRequest(
-            Store.server() + "/watch/summary",
-            { "lite" => "1", "next" => "1" },
-            {
-                :method => Communications.HTTP_REQUEST_METHOD_GET,
-                :headers => { "Authorization" => "Bearer " + t },
-                :responseType => Communications.HTTP_RESPONSE_CONTENT_TYPE_JSON
-            },
-            method(:onSummary)
-        );
+        _direct = new Direct(true, method(:onDirect));
+        (_direct as Direct).start();
     }
 
     // Alerts work from the saved summary, so they still come when the fetch failed.
@@ -117,17 +92,5 @@ class KakasService extends System.ServiceDelegate {
             Alerts.run();
         }
         Background.exit(err == null ? 200 : 0);
-    }
-
-    function onSummary(code as Number, data as Dictionary or String or ByteArray or PersistedContent.Iterator or Null) as Void {
-        if (code == 200 && data instanceof Dictionary) {
-            Store.save(data, true);
-        } else if (code == 401) {
-            Store.setToken(null); // unpaired on the server, or the site session ended
-        }
-        if (Store.linked()) {
-            Alerts.run();
-        }
-        Background.exit(code);
     }
 }

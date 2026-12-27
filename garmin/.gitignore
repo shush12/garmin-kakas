@@ -1,8 +1,4 @@
 bin/
 .vscode/
 *.prg
-mode/direct/
 *.der
-dist/
-manifest-public.xml
-monkey-public.jungle
