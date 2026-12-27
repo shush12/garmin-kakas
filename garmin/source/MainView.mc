@@ -147,6 +147,8 @@ class MainView extends WatchUi.View {
     private var _direct = null;  // the direct build's fetch (Direct.mc) while it runs
     private var _was = null;     // the summary before it
     private var _clock = null;
+    private var _frame as Frame = new Frame();
+    private var _shown as Number = 0;       // since when the home screen shows, by the timer; 0: it does not
     private var _menu = null;    // the schedule, while it is open: a new summary refills it
 
     function initialize() {
@@ -167,9 +169,11 @@ class MainView extends WatchUi.View {
             return;
         }
         tick();     // on opening, fetches; later only if it is time to
+        _shown = System.getTimer();
     }
 
     function onHide() as Void {
+        _shown = 0;
         if (_pair == null) {
             stopTimer();
         }
@@ -188,6 +192,7 @@ class MainView extends WatchUi.View {
             _minute = minute;
             WatchUi.requestUpdate();
         }
+        prepare();
         if (_busy) {
             if (Mode.DIRECT) {
                 // Many requests, so the time is each one's. They are not cancelled: one may
@@ -649,13 +654,51 @@ class MainView extends WatchUi.View {
     // ---------- drawing ----------
 
     function onUpdate(dc as Dc) as Void {
-        dc.setColor(Graphics.COLOR_WHITE, Graphics.COLOR_BLACK);
-        dc.clear();
-        Ui.smooth(dc);
+        var sum = Saved.summary();
+        if (_pair == null && sum != null && _frame.holds(key(sum), sum)) {
+            _frame.show(dc);
+            return;
+        }
+        blank(dc);
         if (_pair != null) {
             drawPairing(dc);
         } else {
             drawHome(dc);
+        }
+    }
+
+    private function blank(dc as Dc) as Void {
+        dc.setColor(Graphics.COLOR_WHITE, Graphics.COLOR_BLACK);
+        dc.clear();
+        Ui.smooth(dc);
+    }
+
+    // All that the home screen's picture depends on, besides the summary.
+    private function key(sum as Dictionary) as String {
+        return Store.today() + "|" + Store.nowMinutes() + "|" + Ui.version + "|" + _focus + "|" + Home.style() + "|"
+            + Store.prayersHidden() + "|" + Store.skipOn() + "|" + note(sum);
+    }
+
+    // While this screen rests, the pictures of it and of the timeline are made, one at a time, so
+    // that a swipe finds them ready. It takes longer than a draw: never when the user waits. Not on
+    // the older watches: nothing is swiped there.
+    private function prepare() as Void {
+        var sum = Saved.summary();
+        if (!Palette.SMOOTH || _shown == 0 || _pair != null || sum == null || System.getTimer() - _shown < 500) {
+            return;
+        }
+        var k = key(sum);
+        if (_frame.holds(k, sum)) {
+            Days.prepare();
+            return;
+        }
+        var to = _frame.begin();
+        if (to != null) {
+            blank(to);
+            drawHome(to);
+            _frame.done(k, sum);
+        } else {
+            Days.prepare();
         }
     }
 
@@ -683,16 +726,17 @@ class MainView extends WatchUi.View {
             return;
         }
 
-        // In the clock's place: that it is refreshing, a problem, or that the data is old.
-        var note = null;
+        _home.draw(dc, sum, note(sum), _focus);
+    }
+
+    // In the clock's place: that it is refreshing, a problem, or that the data is old.
+    private function note(sum as Dictionary) as String? {
         if (_busy && _asked) {
-            note = Home.REFRESHING;
+            return Home.REFRESHING;
         } else if (_short != null) {
-            note = _short;
-        } else if (Store.old(sum)) {
-            note = "עודכן " + sum.get("upd");
+            return _short;
         }
-        _home.draw(dc, sum, note, _focus);
+        return Store.old(sum) ? "עודכן " + sum.get("upd") : null;
     }
 
     private function drawPairing(dc as Dc) as Void {
@@ -762,29 +806,18 @@ class MainDelegate extends WatchUi.BehaviorDelegate {
         return true;
     }
 
-    // When a swipe to the side last opened a screen. A swipe comes as a drag, and then as a swipe or
-    // BACK: the second must not count again, and it may go to the screen that was opened.
-    private static var _swiped as Number = -1000;
-    (:fullcolor)
-    private var _from as Array<Number>? = null;
-
-    static function justSwiped() as Boolean {
-        var ms = System.getTimer() - _swiped;
-        return ms >= 0 && ms < 500;
-    }
-
     // To the left: the timeline. To the right: the roll call, for who may count; for the others it
     // stays the watch's own BACK.
     private function side(left as Boolean) as Boolean {
-        if (justSwiped()) {
+        if (Swipe.echo()) {
             return true;
         }
         if (!_view.ready() || (!left && !Roll.offered())) {
             return false;
         }
-        _swiped = System.getTimer();
+        Swipe.acted();
         if (left) {
-            var t = new TimelineView(true);
+            var t = Days.open(true);
             WatchUi.pushView(t, new TimelineDelegate(t, _view, 1), WatchUi.SLIDE_LEFT);
         } else {
             WatchUi.pushView(RollMenus.open(), new RollDelegate(false), WatchUi.SLIDE_RIGHT);
@@ -795,28 +828,18 @@ class MainDelegate extends WatchUi.BehaviorDelegate {
     // Connect IQ 3.3 and up; the older watches have no touchscreen anyway.
     (:fullcolor)
     function onDrag(evt as WatchUi.DragEvent) as Boolean {
-        var at = evt.getCoordinates();
-        if (evt.getType() == WatchUi.DRAG_TYPE_START) {
-            _from = at;
-        } else if (evt.getType() == WatchUi.DRAG_TYPE_STOP && _from != null) {
-            var dx = at[0] - (_from as Array<Number>)[0];
-            var dy = at[1] - (_from as Array<Number>)[1];
-            _from = null;
-            if (dx.abs() > dy.abs() && dx.abs() > Ui.width / 6) {
-                return side(dx < 0);
-            }
-        }
-        return false;
+        var way = Swipe.way(evt, true);
+        return way != 0 && side(way < 0);
     }
 
     function onSwipe(evt as WatchUi.SwipeEvent) as Boolean {
         var d = evt.getDirection();
-        return (d == WatchUi.SWIPE_LEFT || d == WatchUi.SWIPE_RIGHT) && side(d == WatchUi.SWIPE_LEFT);
+        return Swipe.echo() || ((d == WatchUi.SWIPE_LEFT || d == WatchUi.SWIPE_RIGHT) && side(d == WatchUi.SWIPE_LEFT));
     }
 
     // The button closes the app (false: the system's own); a swipe comes here first, then to onSwipe.
     function onBack() as Boolean {
-        return justSwiped();
+        return Swipe.echo();
     }
 
     // Not handled here, so that a tap comes to onTap and START to onKey.
@@ -966,7 +989,7 @@ class KakasMenuDelegate extends WatchUi.Menu2InputDelegate {
             Home.setStyle(id);
             WatchUi.popView(WatchUi.SLIDE_DOWN);
         } else if (id == :timeline) {
-            var t = new TimelineView(true);
+            var t = Days.open(true);
             WatchUi.switchToView(t, new TimelineDelegate(t, _view, _depth + 1), WatchUi.SLIDE_LEFT);
         } else if (id == :prefs) {
             WatchUi.switchToView(HebMenu.prefs(0), new KakasMenuDelegate(_view, _depth), WatchUi.SLIDE_LEFT);

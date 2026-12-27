@@ -720,7 +720,7 @@ module RollMenus {
         Roll.settle();
         var m = new RollMenu(false);
         Roll.menu = m;
-        Roll.soon(50);
+        Roll.soon(500);     // not while it slides in
         return m;
     }
 
@@ -791,7 +791,7 @@ class RollDelegate extends WatchUi.Menu2InputDelegate {
 
     function onBack() as Void {
         if (!_absent) {
-            if (MainDelegate.justSwiped()) {
+            if (Swipe.echo()) {
                 return;     // the swipe that opened it, which is BACK as well
             }
             Roll.menu = null;

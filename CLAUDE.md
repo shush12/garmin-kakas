@@ -288,7 +288,8 @@ monkeyc -f monkey.jungle -d vivoactive5 -o bin/kakas-vivoactive5.prg -y <key.der
   that their name fits (`build()`). A card's text is wrapped once, when it is first drawn, and
   stays on the screen while the card's top scrolls off. It scrolls like `SectionView`. A tap opens
   an event in full; a swipe to the side changes the day (a new view, so the firmware slides it). The
-  same swipe also comes as `onSwipe` or BACK, which `justTurned()` drops. Yesterday's data is
+  same swipe also comes as `onSwipe` or BACK, which `Swipe.echo()` drops. `Days` keeps both
+  days' views. Yesterday's data is
   shown with its date.
 - `Saved.mc` (the app only): putting the full summary together, taking the installer's token.
   `keep()` takes a fetched summary and writes it to Storage only if it has news or what is there
@@ -322,6 +323,12 @@ monkeyc -f monkey.jungle -d vivoactive5 -o bin/kakas-vivoactive5.prg -y <key.der
   The Venu and vívoactive ignore the menu's `:focus` and open at the top, so there what is over
   goes to the end of the list. The menu redraws its items on every scroll step, so `EventItem`
   works out its lines once a minute (`layout()`) and `draw()` only draws them.
+- `Swipe.mc`: a finger going sideways counts as soon as its way is clear, not when it is lifted. The
+  roll call is a native menu, which cannot tell when the finger is lifted, so only a quick one opens
+  it early.
+- `Frame.mc`: the finished picture of a screen, copied when it slides in or out, as the watch draws it
+  twice then. Making one takes longer than a draw, so `MainView.prepare()` does it only from the
+  timer, while the home screen rests. Whatever a screen shows must be in its `key()`.
 - `SectionView.mc`: cards in a scrolling column (one event in full, open items with count chips,
   messages that a tap opens in full). It follows the finger (`drag()`) and glides (`step()`).
 - `Rtl.mc`: Hebrew line wrapping (read the next section first).

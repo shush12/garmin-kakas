@@ -37,6 +37,13 @@ class TimelineView extends WatchUi.View {
     private var _names as Array<String> = ["", ""] as Array<String>;    // the two days
     private var _minute = -1;       // the one these are from
     private var _blocks as Array<TimelineBlock> = [] as Array<TimelineBlock>;
+    private var _frame as Frame = new Frame();
+    private var _of = null;         // the summary the blocks are from, if prayers were left out, and _live
+    private var _hidden = false;
+    private var _was = false;
+    private var _opens as Number = 0;       // _offset at its opening, worked out at minute _openedAt
+    private var _openedAt = -1;
+    private var _jump = false;      // go to now at the next draw
     private var _version = -1;      // Ui.version the blocks are from
     private var _ppm as Float = 1.0;    // pixels in a minute
     private var _row as Number = 0;     // the height of a line of text
@@ -53,7 +60,7 @@ class TimelineView extends WatchUi.View {
     private var _dragAt = 0;
     private var _fromX = 0;         // where the drag began, and its way: 1 sideways, 2 up or down
     private var _fromY = 0;
-    private var _axis = 0;
+    private var _axis = -1;
     private var _moving = false;    // under the finger
     private var _speed as Float = 0.0;
 
@@ -107,9 +114,12 @@ class TimelineView extends WatchUi.View {
 
     // ---------- where everything goes ----------
 
-    private function build(dc as Dc, jump as Boolean) as Void {
+    private function build(jump as Boolean) as Void {
         _version = Ui.version;
-        _row = dc.getFontHeight(Ui.fs) * 34 / 41;
+        _of = Saved.summary();
+        _hidden = Store.prayersHidden();
+        _was = _live;
+        _row = Graphics.getFontHeight(Ui.fs) * 34 / 41;
         _top = Ui.height * 17 / 100;
         _x0 = Ui.width * 19 / 100;
         _x1 = Ui.width * (Ui.rect ? 97 : 88) / 100;
@@ -172,6 +182,63 @@ class TimelineView extends WatchUi.View {
             _offset = _live ? (nearest(blocks, now, (page / 3 / _ppm).toNumber()) * _ppm).toNumber() - page / 3 : _min;
         }
         clamp();
+        if (jump) {
+            _opens = _offset;
+            _openedAt = now;
+        }
+        _jump = false;
+    }
+
+    // Opened again (Days keeps the view): at now, with everything it has worked out.
+    function again() as Void {
+        still();
+        _axis = -1;
+        _moving = false;
+        _dragAt = 0;
+        _jump = true;
+    }
+
+    private function stale() as Boolean {
+        return _version != Ui.version || _of != Saved.summary() || _hidden != Store.prayersHidden() || _was != _live;
+    }
+
+    private function key() as String {
+        return _names[0] + "|" + Store.nowMinutes() + "|" + _version + "|" + _offset + "|" + _hidden;
+    }
+
+    // Is its picture ready, as it will open?
+    function made() as Boolean {
+        return !stale() && _openedAt == Store.nowMinutes();
+    }
+
+    // Its picture as it will open, before it is asked for.
+    function prepare() as Void {
+        again();
+        settle();
+        var to = _frame.begin();
+        if (to != null) {
+            paint(to, true);
+            _frame.done(key(), _of);
+        }
+    }
+
+    // Everything up to date before a draw.
+    private function settle() as Void {
+        var now = Store.nowMinutes();
+        if (_minute != now || _of != Saved.summary() || _version != Ui.version) {
+            _minute = now;
+            days();
+        }
+        if (stale()) {
+            build(_version < 0 || _jump);
+        } else if (_jump) {
+            if (_openedAt == now) {
+                _offset = _opens;
+                _jump = false;
+            } else {
+                build(true);
+            }
+        }
     }
 
     // The minute to open at: now, or if no card would be on the screen (`third` of it is before
@@ -247,9 +314,9 @@ class TimelineView extends WatchUi.View {
         }
     }
 
-    // The day follows an up or down drag, and glides on when it is let go. For a sideways one:
-    // when it ends, -1 for one to the left and 1 to the right; else 0.
-    function drag(start as Boolean, stop as Boolean, x as Number, y as Number) as Number {
+    // The day follows an up or down drag, and glides on when it is let go. A sideways one is for
+    // Swipe. The end of one that began on another screen does nothing.
+    function drag(start as Boolean, stop as Boolean, x as Number, y as Number) as Void {
         var now = System.getTimer();
         if (start) {
             still();
@@ -257,17 +324,19 @@ class TimelineView extends WatchUi.View {
             _fromX = x;
             _fromY = y;
             _axis = 0;
+        } else if (_axis < 0) {
+            return;
         } else {
             var dx = x - _fromX;
             if (_axis == 0) {
                 var dy = (y - _fromY).abs();
                 if (dx.abs() < 12 && dy < 12) {
-                    return 0;
+                    return;
                 }
                 _axis = dx.abs() > dy ? 1 : 2;
             }
             if (_axis == 1) {
-                return stop && dx.abs() > Ui.width / 6 ? (dx < 0 ? -1 : 1) : 0;
+                return;
             }
             _moving = !stop;
             var d = _dragY - y;
@@ -281,6 +350,7 @@ class TimelineView extends WatchUi.View {
                 _speed = 0.0;       // it rested before it was let go
             }
             if (stop) {
+                _axis = -1;
                 if (_speed.abs() > 0.15) {
                     glideTo(_offset + (_speed * 260).toNumber());
                 } else {
@@ -290,7 +360,6 @@ class TimelineView extends WatchUi.View {
         }
         _dragY = y;
         _dragAt = now;
-        return 0;
     }
 
     // ---------- taps ----------
@@ -329,22 +398,26 @@ class TimelineView extends WatchUi.View {
     // ---------- drawing ----------
 
     function onUpdate(dc as Dc) as Void {
-        var now = Store.nowMinutes();
-        if (_minute != now || _version != Ui.version) {
-            _minute = now;
-            days();
+        settle();
+        if (_glide != null || _moving) {
+            paint(dc, false);
+        } else if (_frame.holds(key(), _of)) {
+            _frame.show(dc);
+        } else {
+            paint(dc, true);
         }
-        if (_version != Ui.version) {
-            build(dc, _version < 0);
-        }
+    }
+
+    // Smooth edges take the watch longer to draw: not while it moves.
+    private function paint(dc as Dc, smooth as Boolean) as Void {
+        var now = _minute;
         var w = Ui.width;
         var h = Ui.height;
         var c = Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER;
         dc.setColor(Graphics.COLOR_WHITE, Graphics.COLOR_BLACK);
         dc.clear();
 
-        // Smooth edges take the watch longer to draw: not while it moves.
-        if (_glide == null && !_moving) {
+        if (smooth) {
             Ui.smooth(dc);
         }
         var x0 = _x0;
@@ -422,18 +495,9 @@ class TimelineView extends WatchUi.View {
             dc.fillRectangle(right - bw, yNow - 1, bw, 2);
         }
 
-        if (bw < _row * 3 / 2) {
-            return;     // very many at once: no room for a word
-        }
-        var rows = bh / _row;
-        if (rows == 0) {
-            if (bh < _row * 3 / 4) {
-                return;
-            }
-            rows = 1;
-        }
+        ready(dc, b, bw, bh);
         if (b.lines == null) {
-            text(dc, b, bw - stripe * 2, rows);
+            return;
         }
         var lines = b.lines as Array<String>;
         var n = lines.size() + (b.hours.length() > 0 ? 1 : 0);
@@ -457,6 +521,15 @@ class TimelineView extends WatchUi.View {
             dc.drawText(x, y, Ui.fs, t, just);
             y += _row;
         }
+    }
+
+    // Works out the card's text, if that was not done yet and there is room for any.
+    private function ready(dc as Dc, b as TimelineBlock, bw as Number, bh as Number) as Void {
+        if (b.lines != null || bw < _row * 3 / 2 || bh < _row * 3 / 4) {
+            return;     // very many at once: no room for a word
+        }
+        var rows = bh / _row;
+        text(dc, b, bw - (Ui.width / 80 + 1) * 2, rows > 0 ? rows : 1);
     }
 
     // The name on as many lines as there is room for (three at most), and the hours under it.
@@ -489,14 +562,46 @@ class TimelineView extends WatchUi.View {
     }
 }
 
+// The two days' views are kept: opening one again, or going from one to the other, builds nothing.
+module Days {
+    var _today = null as TimelineView?;
+    var _next = null as TimelineView?;
+
+    function get(today as Boolean) as TimelineView {
+        if (today) {
+            if (_today == null) {
+                _today = new TimelineView(true);
+            }
+            return _today as TimelineView;
+        }
+        if (_next == null) {
+            _next = new TimelineView(false);
+        }
+        return _next as TimelineView;
+    }
+
+    function open(today as Boolean) as TimelineView {
+        var v = get(today);
+        v.again();
+        return v;
+    }
+
+    // One at a time, if one is not ready.
+    function prepare() as Void {
+        var v = get(true);
+        if (v.made()) {
+            v = get(false);
+        }
+        if (!v.made()) {
+            v.prepare();
+        }
+    }
+}
+
 class TimelineDelegate extends WatchUi.BehaviorDelegate {
     private var _view as TimelineView;
     private var _main as MainView;
     private var _depth as Number;    // screens over the home screen, this one included
-
-    // When a swipe last changed the day. A swipe comes as a drag, and then as a swipe or BACK:
-    // the second must not count again, and it goes to the new day's screen.
-    private static var _turned as Number = -1000;
 
     function initialize(view as TimelineView, main as MainView, depth as Number) {
         BehaviorDelegate.initialize();
@@ -505,17 +610,26 @@ class TimelineDelegate extends WatchUi.BehaviorDelegate {
         _depth = depth;
     }
 
-    private function justTurned() as Boolean {
-        var ms = System.getTimer() - _turned;
-        return (ms >= 0 && ms < 500) || MainDelegate.justSwiped();
-    }
-
     // To the other day, sliding the way the finger went.
     private function turn() as Void {
-        _turned = System.getTimer();
+        Swipe.acted();
         var today = !_view.isToday();
-        var v = new TimelineView(today);
+        var v = Days.open(today);
         WatchUi.switchToView(v, new TimelineDelegate(v, _main, _depth), today ? WatchUi.SLIDE_RIGHT : WatchUi.SLIDE_LEFT);
+    }
+
+    // A finger to the left goes on to tomorrow, and one to the right back: to today, then out.
+    private function side(left as Boolean) as Boolean {
+        if (left != _view.isToday()) {
+            if (left) {
+                return false;       // tomorrow is the last
+            }
+            Swipe.acted();
+            WatchUi.popView(WatchUi.SLIDE_RIGHT);
+            return true;
+        }
+        turn();
+        return true;
     }
 
     function onNextPage() as Boolean {
@@ -533,29 +647,22 @@ class TimelineDelegate extends WatchUi.BehaviorDelegate {
     function onDrag(evt as WatchUi.DragEvent) as Boolean {
         var t = evt.getType();
         var at = evt.getCoordinates();
-        var way = _view.drag(t == WatchUi.DRAG_TYPE_START, t == WatchUi.DRAG_TYPE_STOP, at[0], at[1]);
-        if (way != 0 && (way < 0) == _view.isToday() && !justTurned()) {
-            turn();
+        var way = Swipe.way(evt, false);
+        if (way != 0) {
+            return side(way < 0);
         }
+        _view.drag(t == WatchUi.DRAG_TYPE_START, t == WatchUi.DRAG_TYPE_STOP, at[0], at[1]);
         return true;
     }
 
-    // A swipe to the right is BACK on these watches: from tomorrow it goes to today, from
-    // today it closes the timeline (false: the system's own).
     function onSwipe(evt as WatchUi.SwipeEvent) as Boolean {
-        if (justTurned()) {
-            return true;
-        }
         var d = evt.getDirection();
-        if (_view.isToday() ? d == WatchUi.SWIPE_LEFT : d == WatchUi.SWIPE_RIGHT) {
-            turn();
-            return true;
-        }
-        return false;
+        return Swipe.echo() || ((d == WatchUi.SWIPE_LEFT || d == WatchUi.SWIPE_RIGHT) && side(d == WatchUi.SWIPE_LEFT));
     }
 
+    // The button closes it; a swipe to the right is BACK as well, and goes to today first.
     function onBack() as Boolean {
-        return justTurned();
+        return Swipe.echo();
     }
 
     // Not handled here, so that a tap comes to onTap and START to onKey (see CLAUDE.md).
