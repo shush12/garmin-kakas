@@ -27,10 +27,14 @@ class KakasApp extends Application.AppBase {
 
     (:typecheck([disableBackgroundCheck, disableGlanceCheck]))
     function getInitialView() as [Views] or [Views, InputDelegates] {
-        Store.takeInstalled();
-        Store.schedule();
+        Saved.takeInstalled();
+        Alerts.scheduleNext();
+        Alerts.renewGlance();   // by hand, opening the app does not fetch
         var view = new MainView();
         _view = view;
+        if (Mode.DIRECT) {
+            SignIn.listen(view);
+        }
         return [view, new MainDelegate(view)];
     }
 
@@ -40,7 +44,12 @@ class KakasApp extends Application.AppBase {
         return [new KakasGlance()];
     }
 
-    (:typecheck(disableGlanceCheck))
+    (:typecheck(disableGlanceCheck), :fullcolor)
+    function getServiceDelegate() as [ServiceDelegate] {
+        return [new RollService()];     // sends a roll call first, if one waits
+    }
+
+    (:typecheck(disableGlanceCheck), :fewcolor)
     function getServiceDelegate() as [ServiceDelegate] {
         return [new KakasService()];
     }
@@ -48,17 +57,17 @@ class KakasApp extends Application.AppBase {
     // The background already saved what it fetched: read it again and redraw what is open.
     (:typecheck([disableBackgroundCheck, disableGlanceCheck]))
     function onBackgroundData(data as PersistableType) as Void {
-        Store.drop();
         if (_view != null) {
-            (_view as MainView).changed();
+            (_view as MainView).reload();
         } else {
+            Store.drop();
             WatchUi.requestUpdate();    // the glance
         }
     }
 }
 
-// Every 15 minutes, even when the app is closed: fetch a small summary and save it, so the
-// glance is fresh the moment it is shown.
+// Every 15 minutes, or as the user set, even when the app is closed: fetch a small summary and
+// save it, so the glance is fresh the moment it is shown. Also runs just for an alert.
 (:background)
 class KakasService extends System.ServiceDelegate {
     function initialize() {
@@ -68,6 +77,16 @@ class KakasService extends System.ServiceDelegate {
     private var _direct = null;
 
     function onTemporalEvent() as Void {
+        // A next run is set before anything else, so a failed fetch does not stop the runs.
+        Alerts.scheduleNext();
+        // Not time to fetch (this run is for an alert), or no phone, where the request would only
+        // wait to fail: work from the saved summary.
+        if (Store.linked() && (Alerts.untilFetch() != 0 || !Store.online())) {
+            Alerts.renewGlance();
+            Alerts.run();
+            Background.exit(null);
+            return;
+        }
         if (Mode.DIRECT) {
             // The direct build reads kakas.org itself (Direct.mc), today only.
             // Simulator test builds fetch everything here, so the full fetch shows in the log.
@@ -76,14 +95,13 @@ class KakasService extends System.ServiceDelegate {
             return;
         }
         var t = Store.token();
-        // Without the phone the request would only wait to fail: leave it to the next run.
-        if (t == null || !Store.configured() || !Store.online()) {
+        if (t == null || !Store.configured()) {
             Background.exit(null);
             return;
         }
         Communications.makeWebRequest(
             Store.server() + "/watch/summary",
-            { "lite" => "1" },
+            { "lite" => "1", "next" => "1" },
             {
                 :method => Communications.HTTP_REQUEST_METHOD_GET,
                 :headers => { "Authorization" => "Bearer " + t },
@@ -93,7 +111,11 @@ class KakasService extends System.ServiceDelegate {
         );
     }
 
+    // Alerts work from the saved summary, so they still come when the fetch failed.
     function onDirect(err as String?) as Void {
+        if (Store.linked()) {
+            Alerts.run();
+        }
         Background.exit(err == null ? 200 : 0);
     }
 
@@ -102,6 +124,9 @@ class KakasService extends System.ServiceDelegate {
             Store.save(data, true);
         } else if (code == 401) {
             Store.setToken(null); // unpaired on the server, or the site session ended
+        }
+        if (Store.linked()) {
+            Alerts.run();
         }
         Background.exit(code);
     }
