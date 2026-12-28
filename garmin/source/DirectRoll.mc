@@ -174,7 +174,9 @@ class DirectRoll extends DirectBase {
                 go(STATS, _stats);
             }
         } else if (_phase == STATS && _bg) {
-            view();
+            // Not the list: with a team of 20 there is no memory to put it together. The app knows what it sent.
+            _rows = [] as Array<Dictionary>;
+            end(200, { "ok" => 1 });
         }
     }
 

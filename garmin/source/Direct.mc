@@ -1,18 +1,18 @@
 // Where the summary comes from: the watch reads kakas.org's Supabase itself, with its own login
 // (Login.mc), with the site's own queries and rules. Read-only.
 //
-// Requests (the background's lite fetch skips those marked full):
+// Requests:
 //   [token refresh, about once an hour]
 //   [my own row, once an hour]                users (+ course_array_member)
-//   [my course's companies, once a day]       company            -> scope below
-// then, three at a time in the app, and one at a time in the background, which has little memory:
 //   schedules                                 company (+ daily_schedule, team_schedule, personal_schedule)
 //   [array schedules, if I am in an array]    array_schedule
 //   deadlines and logistics                   company (+ task_deadline, logistics_task_assignment)
-//   inquiries (+ forms, feedback: full)       company (+ inquiry, form, mashov)
+//   inquiries                                 company (+ inquiry)
 //   polls                                     poll
-//   messages (full)                           message
-//   [feedback progress (full)]                rpc/my_mashov_progress
+// The app asks for more, three at a time: Summary.mc. This class is what the background needs, and no
+// more: it has 64 KB, of which the code leaves about 18, and an answer it has no room for fails (-403). So it
+// asks for one thing at a time, saves the day's events as soon as they came, and only counts the rest:
+// a count that fails stays as it was.
 import Toybox.Application;
 import Toybox.Communications;
 import Toybox.Lang;
@@ -24,32 +24,33 @@ import Toybox.Time.Gregorian;
 
 (:background)
 class Direct extends DirectBase {
-    private const SCAN = 600;            // characters of a message's HTML read, at most
-
+    protected const SCAN = 600;         // characters of a message's HTML read, at most
     private const ROW = 3600;           // seconds my own row is good for
+    private const ROOM = 12500;         // bytes the background needs to go on, with the answer still in memory
+    private const PAGE = 8;             // events in a request, where a whole day does not fit
 
-    private enum { ME, COMPANIES, SCHEDULES, ARRAYS, TASKS, LISTS, POLLS, MESSAGES, PROGRESS, TOMORROW, SAVE }
+    protected enum { ME, COMPANIES, SCHEDULES, ARRAYS, PAGES, TASKS, LISTS, POLLS, MESSAGES, PROGRESS, TOMORROW, TEXT, SAVE }
 
-    private var _done as Method;         // method(err as String?) as Void
-    private var _lite as Boolean;        // the background's: today only, fewer lists
-    private var _all as Boolean;         // the user asked: what is kept is asked again too
-    private var _uid = "";
-    private var _team = null;
-    private var _arrays as Array<String> = [] as Array<String>;
-    private var _scope = "";             // PostgREST `or` for rows shared with me
+    protected var _done as Method;       // method(err as String?) as Void
+    protected var _bg = true;
+    protected var _max = 12;             // events kept of a day
+    protected var _uid = "";
+    protected var _team = null;
+    protected var _arrays as Array<String> = [] as Array<String>;
+    protected var _scope = "";           // PostgREST `or` for rows shared with me
+    protected var _sum = {} as Dictionary;
+    protected var _paged = false;        // the schedules come a few events at a time
     private var _sched = null;           // the schedules, and my arrays', until both came
     private var _more = null;
-    private var _sum = {} as Dictionary;
-    private var _saving = false;
+    private var _list = [] as Array;      // the day being put together, and the minute each event starts at
+    private var _keys as Array<Number> = [] as Array<Number>;
+    private var _mine = {} as Dictionary;    // days that my personal schedule has (paged)
     private var _tidy as Array<Dictionary> = [{}, {}] as Array<Dictionary>;     // titles and places, by the site's text
-    private var _mashov as Array<Array> = [] as Array<Array>;  // active feedback forms, [id, title]
 
-    function initialize(lite as Boolean, all as Boolean, done as Method) {
+    function initialize(done as Method) {
         DirectBase.initialize();
-        _lite = lite;
-        _all = all;
         _done = done;
-        _lanes = lite ? 1 : 3;
+        _lanes = 1;
     }
 
     function ready() as Void {
@@ -57,12 +58,10 @@ class Direct extends DirectBase {
             return;
         }
         _uid = uid();
-        _sched = null;
-        _more = null;
         _sum = {};
-        _saving = false;
-        var kept = Application.Storage.getValue("rme");
-        if (!_all && kept instanceof Dictionary && kept.get("ar") != null) {
+        clear();
+        var kept = again() ? null : Application.Storage.getValue("rme");
+        if (kept instanceof Dictionary && kept.get("ar") != null) {
             var age = Time.now().value() - (kept.get("t") as Number);
             if (age >= 0 && age < ROW) {
                 known(kept);
@@ -72,103 +71,150 @@ class Direct extends DirectBase {
         begin([[ME, null]] as Array<Array>);
     }
 
+    // What the app does more than the background (Summary.mc).
+    protected function again() as Boolean {
+        return false;       // what is kept is asked for again too
+    }
+
+    protected function last() as String {
+        return Store.today();
+    }
+
+    // My company is known: what to ask for next.
+    protected function scoped() as Void {
+        var kept = Application.Storage.getValue("scope");
+        _scope = kept instanceof String && kept.find(_company) != null ? kept : "";     // the app finds it
+        rest();
+    }
+
+    protected function rest() as Void {
+        var todo = schedules();
+        todo.addAll([[TASKS, null], [LISTS, null]] as Array<Array>);
+        if (_scope.length() > 0) {
+            todo.add([POLLS, null]);
+        }
+        begin(todo);
+    }
+
+    // The day's events are in _sum.
+    protected function built() as Void {
+        Store.save(_sum, true);
+        _sum = {};
+        if (!_paged) {
+            Application.Storage.deleteValue(flag());
+        }
+    }
+
     function failed(why as Number or String) as Void {
         stop();
-        finish(why instanceof String ? why : netError(why));
+        if (!_paged) {
+            Application.Storage.deleteValue(flag());
+        }
+        finish(why instanceof String ? why : why + " " + _step);
     }
 
     protected function next() as Void {
-        if (_lite || _saving) {
-            finish(null);
-        } else {
-            _saving = true;
-            begin([[SAVE, null]] as Array<Array>);
+        if (_sum.size() > 0) {
+            Store.count(_sum);
         }
+        finish(null);
+    }
+
+    protected function finish(err as String?) as Void {
+        if (dead) {
+            return;
+        }
+        System.println(Store.today() + " " + hhmm(Store.nowMinutes()) + " " + (err == null ? "ok" : "ERR " + err));
+        clear();            // the memory is needed for what comes now
+        _sum = {};
+        _done.invoke(err);
+    }
+
+    protected function clear() as Void {
+        _sched = null;
+        _more = null;
+        _list = [];
+        _keys = [] as Array<Number>;
+        _mine = {};
+        _tidy = [{}, {}] as Array<Dictionary>;
     }
 
     protected function send(what as Number, x) as Void {
         if (what == ME) {
             askMe(what);
-        } else if (what == COMPANIES) {
-            get("company?select=id,course_id,variant", false, what, null);
         } else if (what == SCHEDULES) {
-            askSchedules();
+            // The site's schedules in one request: the company's, my team's and my own.
+            if (_bg) {
+                Application.Storage.setValue(flag(), Store.today());
+            }
+            var sel = "";
+            var flt = "";
+            for (var i = 0; i < 3; i++) {
+                sel += (i > 0 ? "," : "") + table(i) + "(date,events)";
+                flt += filter(i);
+            }
+            get("company?select=" + sel + "&id=eq." + _company + flt, true, what, null);
         } else if (what == ARRAYS) {
-            var ids = "";
-            for (var i = 0; i < _arrays.size(); i++) {
-                ids += (i > 0 ? "," : "") + _arrays[i];
-            }
-            get("array_schedule?select=date,events&array_id=in.(" + ids + ")&date=gte." + Store.today() + "&date=lte." + (_lite ? Store.today() : day(1)),
-                false, what, null);
+            get("array_schedule?select=date,events" + filter(3), false, what, null);
+        } else if (what == PAGES) {
+            askPage(x as Array<Number>);
         } else if (what == TASKS) {
-            get("company?select=task_deadline(id,title,due_date,team,task_status(status)),logistics_task_assignment(status,logistics_task(title,task_date,time_start,due_date))" +
-                "&id=eq." + _company +
-                "&task_deadline.due_date=gte." + day(-7) + "&task_deadline.order=due_date.asc&task_deadline.limit=50&task_deadline.task_status.user_id=eq." + _uid +
-                "&logistics_task_assignment.status=eq.pending&logistics_task_assignment.limit=100",
-                true, what, null);
+            get("company?select=task_deadline(team,task_status(status)),logistics_task_assignment(logistics_task(due_date))" + tasksOf(), true, what, null);
         } else if (what == LISTS) {
-            askLists();
-        } else if (what == POLLS) {
-            get("poll?select=id,title,poll_vote(id)&or=" + _scope + "&is_completed=eq.false&poll_vote.voter_id=eq." + _uid +
-                "&order=created_at.desc&limit=30", false, what, null);
-        } else if (what == MESSAGES) {
-            get("message?select=title,content&or=" + _scope + "&or=(expires_at.is.null,expires_at.gt." + isoNow() + ")" +
-                "&is_hidden=eq.false&order=created_at.desc&limit=5", false, what, null);
-        } else if (what == TOMORROW || what == SAVE) {
-            later(what, null);
+            get("company?select=inquiry(last_activity_at,last_activity_user_id,inquiry_read(last_read_at))" + inquiries(), true, what, null);
         } else {
-            var ids = [];
-            for (var i = 0; i < _mashov.size(); i++) {
-                ids.add(_mashov[i][0]);
-            }
-            post("/rest/v1/rpc/my_mashov_progress", { "p_mashov_ids" => ids }, null, what, null);
+            get("poll?select=poll_vote(id)" + polls(), false, what, null);
         }
     }
 
     protected function took(what as Number, x, code as Number, data) as Boolean {
         var any = data as Object?;
-        if (what == PROGRESS) {
-            gotProgress(code, any);
-            return true;
-        } else if (what == TOMORROW) {
-            _sum.put("ev2", events(_sched as Dictionary, _more != null ? _more as Array : [], day(1)));
-            _sched = null;
-            _more = null;
-            return true;
-        } else if (what == SAVE) {
-            return true;
-        }
-        var one = what == ME || what == SCHEDULES || what == TASKS || what == LISTS;
-        if (code != 200 || !(one ? any instanceof Dictionary : any instanceof Array)) {
-            _step = ["p", "c", "s", "a", "t", "l", "v", "m"][what];
-            failed(code == 200 ? -400 : code);
+        if ((what == SCHEDULES || what == ARRAYS) && (code == Communications.NETWORK_RESPONSE_OUT_OF_MEMORY || code == Communications.NETWORK_RESPONSE_TOO_LARGE
+            || (_bg && System.getSystemStats().freeMemory < ROOM))) {
+            _paged = true;
+            Application.Storage.setValue(flag(), Store.today());
+            clear();
+            rest();
             return false;
+        }
+        var one = what == ME || what == SCHEDULES || what == TASKS || what == LISTS || (what == PAGES && (x as Array)[0] != 3);
+        if (code != 200 || !(one ? any instanceof Dictionary : any instanceof Array)) {
+            _step = ["p", "c", "s", "a", "g", "t", "l", "v", "m", "f"][what];
+            return without(what, code == 200 ? -400 : code);
         }
         if (what == ME) {
             known(keepMe(any as Dictionary));
             return false;
-        } else if (what == COMPANIES) {
-            gotCompanies(any as Array);
-            return false;
         } else if (what == SCHEDULES) {
             _sched = any;
-            buildEvents();
+            build();
         } else if (what == ARRAYS) {
             _more = any;
-            buildEvents();
+            build();
+        } else if (what == PAGES) {
+            gotPage(x as Array<Number>, any);
         } else if (what == TASKS) {
             gotTasks(any as Dictionary);
         } else if (what == LISTS) {
-            gotLists(any as Dictionary);
-        } else if (what == POLLS) {
-            gotPolls(any as Array);
+            _sum.put("inq", unread((any as Dictionary)["inquiry"]));
         } else {
-            gotMessages(any as Array);
+            gotPolls(any as Array);
         }
         return true;
     }
 
-    // ---------- profile and scope ----------
+    // One request failed. Without my row or the schedules there is no summary; without another list there is.
+    // False: that was the end.
+    protected function without(what as Number, code as Number) as Boolean {
+        if (what > PAGES) {
+            System.println("without " + _step + " " + code);
+            return true;
+        }
+        failed(code);
+        return false;
+    }
+
+    // ---------- profile ----------
 
     private function known(user as Dictionary) as Void {
         _company = user.get("co") as String;
@@ -181,354 +227,268 @@ class Direct extends DirectBase {
         if (user.get("ok") == 1) {
             _sum.put("rc", 1);         // the roll call is offered
         }
-        // The course's companies change rarely.
-        var kept = Application.Storage.getValue("scope");
-        if (kept instanceof String && kept.find(_company) != null && (_lite || (!_all && Store.today().equals(Application.Storage.getValue("scopeD"))))) {
-            _scope = kept;
-            rest();
-        } else {
-            begin([[COMPANIES, null]] as Array<Array>);
-        }
-    }
-
-    private function rest() as Void {
-        var todo = [[SCHEDULES, null]] as Array<Array>;
-        if (_arrays.size() > 0) {
-            todo.add([ARRAYS, null]);
-        }
-        todo.addAll([[TASKS, null], [LISTS, null], [POLLS, null]] as Array<Array>);
-        if (!_lite) {
-            todo.add([MESSAGES, null]);
-        }
-        begin(todo);
-    }
-
-    // What is shared with me: rows of my company, plus course-wide or array rows of the other
-    // companies of my course (the site's rule for "my course").
-    private function gotCompanies(all as Array) as Void {
-        var mine = null;
-        for (var i = 0; i < all.size(); i++) {
-            var c = all[i];
-            if (c instanceof Dictionary && _company.equals(c["id"])) {
-                mine = c;
-            }
-        }
-        var others = "";
-        if (mine != null) {
-            var byCourse = (mine as Dictionary).hasKey("course_id");
-            var course = (mine as Dictionary)["course_id"];
-            var regular = !"kaksia".equals((mine as Dictionary)["variant"]);
-            for (var i = 0; i < all.size(); i++) {
-                var c = all[i];
-                if (!(c instanceof Dictionary) || _company.equals(c["id"])) {
-                    continue;
-                }
-                var same = byCourse ? (course != null && course.equals(c["course_id"])) : (regular && !"kaksia".equals(c["variant"]));
-                if (same) {
-                    others += (others.length() > 0 ? "," : "") + c["id"];
-                }
-            }
-        }
-        _scope = others.length() == 0 ? "(company_id.eq." + _company + ")" :
-            "(company_id.eq." + _company + ",and(course_wide.eq.true,company_id.in.(" + others + ")),and(array_id.not.is.null,company_id.in.(" + others + ")))";
-        Application.Storage.setValue("scope", _scope);
-        Application.Storage.setValue("scopeD", Store.today());
-        rest();
+        scoped();
     }
 
     // ---------- schedules ----------
 
-    private function askSchedules() as Void {
-        // The site's schedules in one request: the company's, my team's and my own.
-        var last = _lite ? Store.today() : day(1);
-        var tables = ["daily_schedule", "team_schedule", "personal_schedule"];
-        var sel = "";
-        var flt = "";
-        for (var i = 0; i < tables.size(); i++) {
-            sel += (i > 0 ? "," : "") + tables[i] + "(date,events)";
-            flt += "&" + tables[i] + ".date=gte." + Store.today() + "&" + tables[i] + ".date=lte." + last;
+    // In Storage, today's date: the schedules do not fit in the memory at once. The background's also stands while
+    // it reads them, since the watch may close it in the middle.
+    private function flag() as String {
+        return _bg ? "paged" : "pagedApp";
+    }
+
+    protected function schedules() as Array<Array> {
+        var all = _arrays.size() > 0;
+        _paged = _paged || Store.today().equals(Application.Storage.getValue(flag()));
+        if (_paged) {
+            var todo = [[PAGES, [2, 0]], [PAGES, [0, 0]], [PAGES, [1, 0]]] as Array<Array>;     // my own first
+            if (all) {
+                todo.add([PAGES, [3, 0]]);
+            }
+            return todo;
         }
-        flt += "&team_schedule.team=eq." + (_team != null ? Communications.encodeURL(_team as String) : "none") + "&personal_schedule.user_id=eq." + _uid;
-        get("company?select=" + sel + "&id=eq." + _company + flt, true, SCHEDULES, null);
+        return (all ? [[SCHEDULES, null], [ARRAYS, null]] : [[SCHEDULES, null]]) as Array<Array>;
+    }
+
+    private function table(i as Number) as String {
+        return ["daily_schedule", "team_schedule", "personal_schedule", "array_schedule"][i] as String;
+    }
+
+    // Which rows of a schedule: its days, and whose.
+    private function filter(i as Number) as String {
+        var t = "&" + (i < 3 ? table(i) + "." : "");
+        var f = t + "date=gte." + Store.today() + t + "date=lte." + last();
+        if (i == 1) {
+            f += t + "team=eq." + (_team != null ? Communications.encodeURL(_team as String) : "none");
+        } else if (i == 2) {
+            f += t + "user_id=eq." + _uid;
+        } else if (i == 3) {
+            var ids = "";
+            for (var k = 0; k < _arrays.size(); k++) {
+                ids += (k > 0 ? "," : "") + _arrays[k];
+            }
+            f += "&array_id=in.(" + ids + ")";
+        }
+        return f;
     }
 
     // Once the schedules came, and my arrays' if I am in any.
-    private function buildEvents() as Void {
+    private function build() as Void {
         if (_sched == null || (_more == null && _arrays.size() > 0)) {
             return;
         }
-        var arrays = _more != null ? _more as Array : [];
-        var s = _sched as Dictionary;
-        _sum.put("v", 1);
-        _sum.put("day", Store.today());
-        _sum.put("upd", hhmm(Store.nowMinutes()));
-        _sum.put("ev", events(s, arrays, Store.today()));
-        if (!_lite) {
+        day("ev", Store.today());
+        if (last().equals(Store.today())) {
+            clear();
+        } else {
             _todo.add([TOMORROW, null]);
         }
+        built();
     }
 
-    // ---------- deadlines and logistics ----------
-
-    private function gotTasks(d as Dictionary) as Void {
-        // Deadlines of my team (or of everyone) not marked done, by due date: [DD.MM, title].
-        var dtl = [];
-        var n = 0;
-        var td = d["task_deadline"];
-        if (td instanceof Array) {
-            for (var i = 0; i < td.size(); i++) {
-                var t = td[i];
-                if (!(t instanceof Dictionary) || !(t["due_date"] instanceof String)) {
-                    continue;
-                }
-                if (t["team"] != null && _team != null && !_team.equals(t["team"])) {
-                    continue;
-                }
-                if (isDone(t["task_status"])) {
-                    continue;
-                }
-                n++;
-                if (dtl.size() < (_lite ? 3 : 8)) {
-                    var due = t["due_date"] as String;
-                    dtl.add([due.substring(8, 10) + "." + due.substring(5, 7), line(t["title"], 48)]);
-                }
-            }
-        }
-        _sum.put("dt", n);
-        _sum.put("dtl", dtl);
-
-        // Logistics: by date, [DD.MM, HH:MM, title].
-        var most = _lite ? 3 : 8;
-        var many = 0;
-        var lt = [] as Array;
-        var la = d["logistics_task_assignment"];
-        if (la instanceof Array) {
-            for (var i = 0; i < la.size(); i++) {
-                var a = la[i];
-                var t = a instanceof Dictionary ? a["logistics_task"] : null;
-                if (!(t instanceof Dictionary)) {
-                    continue;
-                }
-                var date = t["task_date"] instanceof String ? t["task_date"] as String : (t["due_date"] instanceof String ? t["due_date"] as String : "9999");
-                many++;
-                // Only the first ones are kept, in order.
-                var key = date.length() < 10 ? 99999999 : (date.substring(0, 4) + date.substring(5, 7) + date.substring(8, 10)).toNumber();
-                key = key == null ? 99999999 : key;
-                var at = lt.size();
-                while (at > 0 && ((lt[at - 1] as Array)[4] as Number) > key) {
-                    at--;
-                }
-                if (at < most) {
-                    put(lt, [date, t["task_date"] instanceof String, t["time_start"], t["title"], key], at);
-                    if (lt.size() > most) {
-                        lt = lt.slice(0, most);
-                    }
-                }
-            }
-        }
-        var ltl = [];
-        for (var i = 0; i < lt.size(); i++) {
-            var t = lt[i] as Array;
-            var date = t[0] as String;
-            ltl.add([t[1] == true ? date.substring(8, 10) + "." + date.substring(5, 7) : "", hhmm5(t[2]), line(t[3], 48)]);
-        }
-        _sum.put("lt", many);
-        _sum.put("ltl", ltl);
-    }
-
-    // ---------- inquiries, forms, feedback, polls, messages ----------
-
-    private function askLists() as Void {
-        var sel = "inquiry(last_activity_at,last_activity_user_id,inquiry_read(last_read_at))";
-        var flt = "&inquiry.inquiry_read.user_id=eq." + _uid + "&inquiry.order=last_activity_at.desc&inquiry.limit=200";
-        if (!_lite) {
-            sel += ",form(title,closes_at,form_response(id)),mashov(id,title)";
-            flt += "&form.form_response.user_id=eq." + _uid + "&form.order=created_at.desc&form.limit=100" +
-                "&mashov.is_active=eq.true&mashov.order=created_at.desc&mashov.limit=20";
-        }
-        get("company?select=" + sel + "&id=eq." + _company + flt, true, LISTS, null);
-    }
-
-    private function gotLists(d as Dictionary) as Void {
-        // Inquiries with activity by someone else since I last read them.
-        var unread = 0;
-        var iq = d["inquiry"];
-        if (iq instanceof Array) {
-            for (var i = 0; i < iq.size(); i++) {
-                var q = iq[i];
-                if (!(q instanceof Dictionary) || _uid.equals(q["last_activity_user_id"]) || !(q["last_activity_at"] instanceof String)) {
-                    continue;
-                }
-                var reads = q["inquiry_read"];
-                var read = reads instanceof Array && reads.size() > 0 && reads[0] instanceof Dictionary ? (reads[0] as Dictionary)["last_read_at"] : null;
-                if (!(read instanceof String) || isoKey(q["last_activity_at"] as String) > isoKey(read as String)) {
-                    unread++;
-                }
-            }
-        }
-        _sum.put("inq", unread);
-
-        if (!_lite) {
-            // Forms I have not answered that are still open.
-            var fml = [];
-            var n = 0;
-            var fs = d["form"];
-            var now = isoKey(isoNow());
-            if (fs instanceof Array) {
-                for (var i = 0; i < fs.size(); i++) {
-                    var f = fs[i];
-                    if (!(f instanceof Dictionary) || count(f["form_response"]) > 0) {
-                        continue;
-                    }
-                    if (f["closes_at"] instanceof String && isoKey(f["closes_at"] as String) <= now) {
-                        continue;
-                    }
-                    n++;
-                    if (fml.size() < 5) {
-                        fml.add(line(f["title"], 60));
-                    }
-                }
-            }
-            _sum.put("fm", n);
-            _sum.put("fml", fml);
-            // Active feedback forms; whether I finished each is asked last.
-            _mashov = [] as Array<Array>;
-            var mb = d["mashov"];
-            if (mb instanceof Array) {
-                for (var i = 0; i < mb.size(); i++) {
-                    var m = mb[i];
-                    if (m instanceof Dictionary && m["id"] instanceof String) {
-                        _mashov.add([m["id"], line(m["title"], 60)]);
-                    }
-                }
-            }
-            if (_mashov.size() > 0) {
-                _todo.add([PROGRESS, null]);
-            } else {
-                _sum.put("mb", 0);
-                _sum.put("mbl", []);
-            }
-        }
-    }
-
-    // Polls shared with me that I have not voted in.
-    private function gotPolls(ps as Array) as Void {
-        var pll = [];
-        var n = 0;
-        for (var i = 0; i < ps.size(); i++) {
-            var p = ps[i];
-            if (p instanceof Dictionary && count(p["poll_vote"]) == 0) {
-                n++;
-                if (pll.size() < 5) {
-                    pll.add(line(p["title"], 60));
-                }
-            }
-        }
-        _sum.put("pl", n);
-        if (!_lite) {
-            _sum.put("pll", pll);
-        }
-    }
-
-    private function gotMessages(ms as Array) as Void {
-        var msg = [];
-        for (var i = 0; i < ms.size(); i++) {
-            var m = ms[i];
-            if (m instanceof Dictionary) {
-                msg.add([line(m["title"], 60), line(m["content"], 160)]);
-            }
-        }
-        _sum.put("msg", msg);
-    }
-
-    // Feedback forms I have not finished, by the site's own check: [{mashov_id, complete}, ...]. If it
-    // fails, the count is left out.
-    private function gotProgress(code as Number, list as Object?) as Void {
-        if (code == 200 && list instanceof Array) {
-            var done = {} as Dictionary;
-            for (var i = 0; i < list.size(); i++) {
-                var p = list[i];
-                if (p instanceof Dictionary && p["complete"] == true) {
-                    done.put(p["mashov_id"], true);
-                }
-            }
-            var mbl = [];
-            var n = 0;
-            for (var i = 0; i < _mashov.size(); i++) {
-                var m = _mashov[i];
-                if (!done.hasKey(m[0])) {
-                    n++;
-                    if (mbl.size() < 5) {
-                        mbl.add(m[1]);
-                    }
-                }
-            }
-            _sum.put("mb", n);
-            _sum.put("mbl", mbl);
+    // A day's events as the site shows them: my personal schedule for the day, if it has a row, replaces the
+    // company's, team's and arrays'. [start, end, title, location, kind], by start time.
+    protected function day(name as String, date as String) as Void {
+        var s = _sched as Dictionary;
+        var own = rowsOn(s["personal_schedule"], date);
+        if (own != null) {
+            place(own, date);
         } else {
-            System.println("mashov progress: " + code);
+            place(rowsOn(s["daily_schedule"], date), date);
+            place(rowsOn(s["team_schedule"], date), date);
+            place(rowsOn(_more, date), date);
         }
-        _mashov = [] as Array<Array>;
+        keep(name);
     }
 
-    // ---------- the summary's pieces ----------
+    protected function keep(name as String) as Void {
+        if (!_sum.hasKey("day")) {
+            _sum.put("v", 1);
+            _sum.put("day", Store.today());
+            _sum.put("upd", hhmm(Store.nowMinutes()));
+        }
+        _sum.put(name, _list);
+        _list = [];
+        _keys = [] as Array<Number>;
+    }
 
-    // A day's events as the site shows them: my personal schedule for
-    // the day, if it has a row, replaces the company's, team's and arrays'. Hidden ones dropped,
-    // by start time, exact repeats dropped. [start, end, title, location, kind]. The lite list is
-    // the next events only (what is over is left out).
-    private function events(s as Dictionary, arrays as Array, date as String) as Array {
-        var own = null;
-        var ps = s["personal_schedule"];
-        if (ps instanceof Array) {
-            for (var i = 0; i < ps.size(); i++) {
-                var r = ps[i];
-                if (r instanceof Dictionary && date.equals(r["date"]) && r["events"] instanceof Array) {
-                    own = r["events"];
-                    break;
-                }
-            }
-        }
-        var rows = own != null ? own as Array : rowsOn(s["daily_schedule"], date);
-        if (own == null) {
-            rows.addAll(rowsOn(s["team_schedule"], date));
-            rows.addAll(rowsOn(arrays, date));
-        }
-        var max = _lite ? 12 : 30;
+    // Adds events in their place, without those that are hidden, or an exact repeat. The background's list is only
+    // of what is not over.
+    private function place(rows as Array?, date as String) as Void {
         var now = Store.nowMinutes();
-        var live = _lite && date.equals(Store.today());
-        var out = [] as Array;
-        var keys = [] as Array<Number>;     // the minute each starts at
-        for (var i = 0; i < rows.size(); i++) {
-            var e = rows[i];
+        for (var i = 0; rows != null && i < rows.size(); i++) {
+            var e = rows[i] as Object?;
             if (!(e instanceof Dictionary) || e["hidden"] == true) {
                 continue;
             }
             var ev = [hhmm5(e["time_start"]), hhmm5(e["time_end"]), "", "", ""];
-            if (live && Store.isOver(ev, now)) {
+            if (_bg && Store.isOver(ev, now)) {
+                continue;
+            }
+            // After what starts before it, or with it. From the end: they mostly come in order.
+            var key = Store.minutes(ev[0]);
+            var at = _keys.size();
+            while (at > 0 && _keys[at - 1] > key) {
+                at--;
+            }
+            if (at >= _max) {
                 continue;
             }
             ev[2] = tidy(0, e["title"], 48);
-            // After what starts before it, or with it. From the end: they mostly come in order.
-            var key = Store.minutes(ev[0]);
-            var at = keys.size();
-            while (at > 0 && keys[at - 1] > key) {
-                at--;
+            if ((ev[2] as String).length() == 0) {
+                ev[2] = "אירוע";        // no name, or only what the fonts do not have (an emoji)
             }
             var twice = false;
-            for (var j = at - 1; j >= 0 && keys[j] == key && !twice; j--) {
-                var o = out[j] as Array;
+            for (var j = at - 1; j >= 0 && _keys[j] == key && !twice; j--) {
+                var o = (_list as Array<Array>)[j];
                 twice = (ev[1] as String).equals(o[1]) && (ev[2] as String).equals(o[2]);
             }
             if (twice) {
                 continue;
             }
-            ev[3] = _lite ? "" : tidy(1, e["location"], 32);
+            ev[3] = _bg ? "" : tidy(1, e["location"], 32);
             ev[4] = kind(e["category"]);
-            put(out, ev, at);
-            put(keys, key, at);
+            put(_list, ev, at);
+            put(_keys as Array, key, at);
+            if (_keys.size() > _max) {
+                _list = _list.slice(0, _max);
+                _keys = _keys.slice(0, _max) as Array<Number>;
+            }
         }
-        return out.size() > max ? out.slice(0, max) : out;
+    }
+
+    // The events of the rows dated `date`, or null if there is no such row. (`rows` may be of any kind.)
+    private function rowsOn(rows, date as String) as Array? {
+        var out = null;
+        if (rows instanceof Array) {
+            for (var i = 0; i < rows.size(); i++) {
+                var r = rows[i];
+                if (r instanceof Dictionary && date.equals(r["date"]) && r["events"] instanceof Array) {
+                    out = out == null ? r["events"] : (out as Array).addAll(r["events"] as Array);
+                }
+            }
+        }
+        return out;
+    }
+
+    // ---------- the same, a few events at a time ----------
+
+    // `x`: which schedule, and from which event on. All days' rows come together, each with its own events.
+    private function askPage(x as Array<Number>) as Void {
+        var sel = "(date";
+        for (var i = 0; i < PAGE; i++) {
+            sel += ",e" + i + ":events-%3E" + (x[1] + i);
+        }
+        if (x[0] == 3) {
+            get("array_schedule?select=" + sel.substring(1, sel.length()) + filter(3), false, PAGES, x);
+        } else {
+            get("company?select=" + table(x[0]) + sel + ")&id=eq." + _company + filter(x[0]) + "&" + table(x[0]) + ".events=not.is.null", true, PAGES, x);
+        }
+    }
+
+    // Each day is put together in _sum, as [events, their minutes], until the last page.
+    private function gotPage(x as Array<Number>, any) as Void {
+        var rows = x[0] == 3 ? any : (any as Dictionary)[table(x[0])];
+        var more = false;
+        for (var i = 0; rows instanceof Array && i < rows.size(); i++) {
+            var r = rows[i] as Object?;
+            if (!(r instanceof Dictionary) || !(r["date"] instanceof String)) {
+                continue;
+            }
+            var date = r["date"] as String;
+            if (x[0] == 2) {
+                _mine.put(date, true);
+            } else if (_mine.hasKey(date)) {
+                continue;
+            }
+            var es = [];
+            for (var k = 0; k < PAGE; k++) {
+                es.add(r["e" + k]);
+            }
+            more = more || es[PAGE - 1] != null;
+            var had = _tidy[1].get(date) as Array?;
+            _list = had != null ? had[0] as Array : [];
+            _keys = (had != null ? had[1] : []) as Array<Number>;
+            place(es, date);
+            _tidy[1].put(date, [_list, _keys]);
+        }
+        if (more) {
+            _todo = ([[PAGES, [x[0], x[1] + PAGE]]] as Array<Array>).addAll(_todo) as Array<Array>;
+        } else if (_todo.size() == 0 || (_todo[0] as Array)[0] != PAGES) {
+            var days = [Store.today(), last()];
+            for (var i = 0; i < (days[0].equals(days[1]) ? 1 : 2); i++) {
+                var had = _tidy[1].get(days[i]) as Array?;
+                _list = had != null ? had[0] as Array : [];
+                keep(i == 0 ? "ev" : "ev2");
+            }
+            clear();
+            built();
+        }
+    }
+
+    // ---------- counts ----------
+
+    // My team's deadlines (or everyone's), and tasks given out.
+    protected function tasksOf() as String {
+        return "&id=eq." + _company + "&task_deadline.due_date=gte." + dayAfter(-7) + "&task_deadline.order=due_date.asc&task_deadline.limit=50&task_deadline.task_status.user_id=eq." + _uid +
+            "&logistics_task_assignment.status=eq.pending&logistics_task_assignment.limit=100";
+    }
+
+    protected function inquiries() as String {
+        return "&id=eq." + _company + "&inquiry.inquiry_read.user_id=eq." + _uid + "&inquiry.order=last_activity_at.desc&inquiry.limit=200";
+    }
+
+    protected function polls() as String {
+        return "&or=" + _scope + "&is_completed=eq.false&poll_vote.voter_id=eq." + _uid + "&order=created_at.desc&limit=30";
+    }
+
+    protected function gotTasks(d as Dictionary) as Void {
+        var n = 0;
+        var td = d["task_deadline"] as Object?;
+        for (var i = 0; td instanceof Array && i < (td as Array).size(); i++) {
+            n += due(td[i]) ? 1 : 0;
+        }
+        _sum.put("dt", n);
+        n = 0;
+        var la = d["logistics_task_assignment"] as Object?;
+        for (var i = 0; la instanceof Array && i < la.size(); i++) {
+            var a = la[i] as Object?;
+            n += a instanceof Dictionary && a["logistics_task"] instanceof Dictionary ? 1 : 0;
+        }
+        _sum.put("lt", n);
+    }
+
+    // A deadline of my team (or of everyone) that is not marked done.
+    protected function due(t) as Boolean {
+        return t instanceof Dictionary && (t["team"] == null || _team == null || (_team as Object).equals(t["team"])) && !isDone(t["task_status"]);
+    }
+
+    // Inquiries with activity by someone else since I last read them.
+    protected function unread(iq) as Number {
+        var n = 0;
+        for (var i = 0; iq instanceof Array && i < iq.size(); i++) {
+            var q = iq[i] as Object?;
+            if (!(q instanceof Dictionary) || _uid.equals(q["last_activity_user_id"]) || !(q["last_activity_at"] instanceof String)) {
+                continue;
+            }
+            var reads = q["inquiry_read"];
+            var read = reads instanceof Array && reads.size() > 0 && reads[0] instanceof Dictionary ? (reads[0] as Dictionary)["last_read_at"] : null;
+            if (!(read instanceof String) || isoKey(q["last_activity_at"] as String) > isoKey(read as String)) {
+                n++;
+            }
+        }
+        return n;
+    }
+
+    // Polls shared with me that I have not voted in.
+    protected function gotPolls(ps as Array) as Void {
+        var n = 0;
+        for (var i = 0; i < ps.size(); i++) {
+            var p = ps[i] as Object?;
+            n += p instanceof Dictionary && count(p["poll_vote"]) == 0 ? 1 : 0;
+        }
+        _sum.put("pl", n);
     }
 
     // line(), for what comes again and again in a schedule.
@@ -559,21 +519,7 @@ class Direct extends DirectBase {
         return "";
     }
 
-    // The events of every row of `rows` dated `date`.
-    private function rowsOn(rows, date as String) as Array {
-        var out = [];
-        if (rows instanceof Array) {
-            for (var i = 0; i < rows.size(); i++) {
-                var r = rows[i];
-                if (r instanceof Dictionary && date.equals(r["date"]) && r["events"] instanceof Array) {
-                    out.addAll(r["events"] as Array);
-                }
-            }
-        }
-        return out;
-    }
-
-    private function isDone(st) as Boolean {
+    protected function isDone(st) as Boolean {
         if (st instanceof Array) {
             for (var i = 0; i < st.size(); i++) {
                 var s = st[i];
@@ -585,13 +531,13 @@ class Direct extends DirectBase {
         return false;
     }
 
-    private function count(v) as Number {
+    protected function count(v) as Number {
         return v instanceof Array ? v.size() : 0;
     }
 
     // ---------- helpers ----------
 
-    private function put(arr as Array, item, at as Number) as Void {
+    protected function put(arr as Array, item, at as Number) as Void {
         arr.add(item);
         for (var i = arr.size() - 1; i > at; i--) {
             arr[i] = arr[i - 1];
@@ -599,22 +545,23 @@ class Direct extends DirectBase {
         arr[at] = item;
     }
 
-    private function day(offset as Number) as String {
-        var i = Gregorian.info(Time.now().add(new Time.Duration(offset * 86400)), Time.FORMAT_SHORT);
+    // By noon: a day may have 23 hours, or 25.
+    protected function dayAfter(offset as Number) as String {
+        var i = Gregorian.info(Time.today().add(new Time.Duration(offset * 86400 + 43200)), Time.FORMAT_SHORT);
         return Lang.format("$1$-$2$-$3$", [i.year, (i.month as Number).format("%02d"), (i.day as Number).format("%02d")]);
     }
 
-    private function hhmm(m as Number) as String {
+    protected function hhmm(m as Number) as String {
         return (m / 60).format("%02d") + ":" + (m % 60).format("%02d");
     }
 
     // "08:30:00" to "08:30"; anything else to "".
-    private function hhmm5(v) as String {
+    protected function hhmm5(v) as String {
         return v instanceof String && (v as String).length() >= 5 ? (v as String).substring(0, 5) : "";
     }
 
     // "2026-12-21T14:05..." to 202612211405, comparable. UTC on both sides of each comparison.
-    private function isoKey(s as String) as Long {
+    protected function isoKey(s as String) as Long {
         if (s.length() < 16) {
             return 0l;
         }
@@ -622,17 +569,11 @@ class Direct extends DirectBase {
         return n == null ? 0l : n;
     }
 
-    private function isoNow() as String {
-        var i = Gregorian.utcInfo(Time.now(), Time.FORMAT_SHORT);
-        return (i.year as Number).format("%04d") + "-" + (i.month as Number).format("%02d") + "-" + (i.day as Number).format("%02d") +
-            "T" + (i.hour as Number).format("%02d") + ":" + (i.min as Number).format("%02d") + ":00";
-    }
-
     // Text for the watch, on one line: tags dropped, entities decoded (named and numeric),
     // links as "(קישור)", emoji dropped, white space collapsed, an ellipsis if cut. Reads at most
     // SCAN characters, and takes plain text a run at a time: work on each character is what trips the
     // watchdog, on a day with many events.
-    private function line(v, max as Number) as String {
+    protected function line(v, max as Number) as String {
         if (!(v instanceof String)) {
             return "";
         }
@@ -671,7 +612,11 @@ class Direct extends DirectBase {
             var ch = c[i];
             i++;
             if (ch == '<') {
-                var end = c.slice(i, null).indexOf('>');
+                // Near, as a rule: a copy of all the rest for each tag is slow.
+                var end = c.slice(i, i + 60 < n ? i + 60 : n).indexOf('>');
+                if (end < 0) {
+                    end = c.slice(i, null).indexOf('>');
+                }
                 i = end < 0 ? n : i + end + 1;
                 out = space(out);
             } else if (ch == '&') {
@@ -704,7 +649,7 @@ class Direct extends DirectBase {
     }
 
     // "http://", "https://" or "www." at `i`.
-    private function link(c as Array<Char>, i as Number) as Boolean {
+    protected function link(c as Array<Char>, i as Number) as Boolean {
         if (i + 1 >= c.size() || c[i + 1] != (c[i] == 'h' ? 't' : 'w')) {
             return false;
         }
@@ -716,7 +661,7 @@ class Direct extends DirectBase {
     }
 
     // An HTML entity's text: amp, lt, gt, quot, apos, nbsp, #nn and #xHH.
-    private function entity(e as String) as String {
+    protected function entity(e as String) as String {
         if (e.length() > 1 && e.substring(0, 1).equals("#")) {
             var hex = e.substring(1, 2).equals("x") || e.substring(1, 2).equals("X");
             var n = (hex ? e.substring(2, e.length()) : e.substring(1, e.length())).toNumberWithBase(hex ? 16 : 10);
@@ -728,11 +673,11 @@ class Direct extends DirectBase {
     }
 
     // `s` ending in one space (none at the start).
-    private function space(s as String) as String {
+    protected function space(s as String) as String {
         return s.length() == 0 || s.substring(s.length() - 1, s.length()).equals(" ") ? s : s + " ";
     }
 
-    private function trim(s as String) as String {
+    protected function trim(s as String) as String {
         while (s.length() > 0 && s.substring(0, 1).equals(" ")) {
             s = s.substring(1, s.length());
         }
@@ -740,31 +685,5 @@ class Direct extends DirectBase {
             s = s.substring(0, s.length() - 1);
         }
         return s;
-    }
-
-    private function netError(code as Number) as String {
-        if (code == Communications.BLE_CONNECTION_UNAVAILABLE || code == -2) {
-            return "אין חיבור לטלפון. בדקו שאפליקציית Garmin Connect פתוחה ושה-Bluetooth פעיל.";
-        }
-        if (code == Communications.NETWORK_REQUEST_TIMED_OUT) {
-            return "הקקסיה לא ענתה בזמן. נסו שוב.";
-        }
-        // Short, so the home screen shows it whole: the code and the step (see the request list).
-        return "שגיאה " + code + " " + _step;
-    }
-
-    private function finish(err as String?) as Void {
-        if (dead) {
-            return;
-        }
-        if (err == null) {
-            Store.save(_sum, _lite);
-        }
-        System.println(Store.today() + " " + hhmm(Store.nowMinutes()) + " direct " + (_lite ? "lite " : "") + (err == null ? "ok" : "ERR " + err) +
-            " | ev " + Store.list(_sum, "ev").size() + " ev2 " + Store.list(_sum, "ev2").size() + " msg " + Store.list(_sum, "msg").size() +
-            " pl " + Store.num(_sum, "pl") + " fm " + Store.num(_sum, "fm") + " mb " + Store.num(_sum, "mb") + " inq " + Store.num(_sum, "inq") +
-            " dt " + Store.num(_sum, "dt") + " lt " + Store.num(_sum, "lt"));
-        _sum = {};
-        _done.invoke(err);
     }
 }

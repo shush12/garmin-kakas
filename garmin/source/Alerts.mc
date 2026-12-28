@@ -123,7 +123,9 @@ module Alerts {
         }
         var now = Store.nowMinutes();
         // The soonest run the system allows: 5 minutes after the last one, and not before now.
-        var day0 = Time.today().value();
+        // The day's start by the clock as it is now: on a day the clock changes, not when it began.
+        var day0 = Time.now().value();
+        day0 = day0 - day0 % 60 - now * 60;
         var soonest = now + 1;
         var last = Background.getLastTemporalEventTime();
         if (last != null) {

@@ -436,6 +436,19 @@ module Roll {
             forget();
             return;
         }
+        if (data.get("ok") != null) {
+            // The background sent it, and says no more: the site's list is ours now.
+            load();
+            if (people != null) {
+                s.setValue("rc", { "m" => people, "s" => started, "f" => ended, "u" => until, "a" => _minutes, "t" => 0 } as Dictionary<String, Application.PropertyValueType>);
+            }
+            settled(sent);
+            load();
+            if (menu != null) {
+                (menu as RollMenu).fill();
+            }
+            return;
+        }
         if (!(data.get("m") instanceof Array)) {
             failed();
             return;
@@ -454,6 +467,24 @@ module Roll {
                 s.deleteValue("rcq");
             }
         }
+        settled(sent);
+        // The site's times, by the watch's clock.
+        var t = now();
+        var skew = t - (data.get("n") as Number);
+        var at = data.get("s") as Number;
+        s.setValue("rc", {
+            "m" => data.get("m"), "s" => at > 0 ? at + skew : 0, "f" => data.get("f"),
+            "u" => t + (data.get("x") as Number), "a" => data.get("a"), "t" => t
+        } as Dictionary<String, Application.PropertyValueType>);
+        load();
+        if (menu != null) {
+            (menu as RollMenu).fill();
+        }
+    }
+
+    // The site has what was sent.
+    function settled(sent as Dictionary) as Void {
+        var s = Application.Storage;
         if (_q != null && sent.get("m") != null) {
             var q = _q as Dictionary;
             drop(q.get("m") as Dictionary, sent.get("m") as Dictionary);
@@ -476,18 +507,6 @@ module Roll {
             } else {
                 s.setValue("rcq", q as Dictionary<String, Application.PropertyValueType>);
             }
-        }
-        // The site's times, by the watch's clock.
-        var t = now();
-        var skew = t - (data.get("n") as Number);
-        var at = data.get("s") as Number;
-        s.setValue("rc", {
-            "m" => data.get("m"), "s" => at > 0 ? at + skew : 0, "f" => data.get("f"),
-            "u" => t + (data.get("x") as Number), "a" => data.get("a"), "t" => t
-        } as Dictionary<String, Application.PropertyValueType>);
-        load();
-        if (menu != null) {
-            (menu as RollMenu).fill();
         }
     }
 
@@ -523,6 +542,7 @@ module Roll {
         Application.Storage.deleteValue("rcq");
         Application.Storage.deleteValue("rca");
         Application.Storage.deleteValue("rcd");
+        Application.Storage.deleteValue("rcx");
         Company.forget();
         if (_direct != null) {
             (_direct as DirectRoll).dead = true;
