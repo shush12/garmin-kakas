@@ -19,7 +19,7 @@ module Store {
     // The summary is kept in parts, because the glance and the background have only
     // 32 KB on the older watches (Forerunner 245 Music, 745, 945) and a full summary does not
     // fit there: "sum" is the app's last full summary, "lite" the background's since then
-    // (today only, no lists), and "gl" the little the glance shows. "evs" is the whole day's
+    // (today only, counts without lists), and "gl" the little the glance shows. "evs" is the whole day's
     // events, since the lite summary has only those still to come.
     function forget() as Void {
         drop();
@@ -65,6 +65,7 @@ module Store {
         var prev = Application.Storage.getValue("gl");
         Application.Storage.setValue("gl", glanceOf(d, prev instanceof Dictionary ? prev : null, all));
         if (lite) {
+            d.remove("ev");                 // "evs" has them
             Application.Storage.setValue("lite", d);
         } else {
             Application.Storage.setValue("full", Time.now().value());
@@ -73,21 +74,36 @@ module Store {
         }
     }
 
+    // The background's counts, which come after its events. One that failed stays as it was.
+    function count(d as Dictionary) as Void {
+        var to = ["lite", "gl"];
+        for (var i = 0; i < to.size(); i++) {
+            var was = Application.Storage.getValue(to[i]);
+            if (was instanceof Dictionary) {
+                var keys = d.keys();
+                for (var k = 0; k < keys.size(); k++) {
+                    was.put(keys[k], d.get(keys[k]));
+                }
+                Application.Storage.setValue(to[i], was as Dictionary<String, Application.PropertyValueType>);
+            }
+        }
+        drop();
+    }
+
     // How many of the next events the glance gets: fewer where it has little memory.
     (:fullcolor) const GLANCE_EVENTS = 10;
     (:fewcolor) const GLANCE_EVENTS = 6;
 
     // The glance's keys, and the next events as [start, end, title], with the kind only for a
     // break or a meal. The glance has about 4 KB for all of it on the older watches, so a title
-    // is cut to 32 characters (it has two short lines at most). A lite summary lacks some
-    // counts (feedback, "mb"): those stay as the last full one had them that day.
+    // is cut to 32 characters (it has two short lines at most). A lite summary comes without
+    // the counts, and never has some (feedback, "mb"): those stay as they were.
     function glanceOf(d as Dictionary, prev as Dictionary?, all as Array) as Dictionary {
         var g = {} as Dictionary<String, Object>;
         var keys = ["day", "upd", "inq", "lt", "dt", "mb", "pl", "fm"];
-        var same = prev != null && sameDay(prev, d);
         for (var i = 0; i < keys.size(); i++) {
             var v = d.get(keys[i]);
-            if (v == null && same) {
+            if (v == null && prev != null) {
                 v = (prev as Dictionary).get(keys[i]);
             }
             if (v != null) {

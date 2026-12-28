@@ -3,6 +3,7 @@
 // background's code too and has no memory left: there the count is sent when the app opens.
 import Toybox.Application;
 import Toybox.Background;
+import Toybox.Communications;
 import Toybox.Lang;
 import Toybox.PersistedContent;
 import Toybox.Time;
@@ -13,7 +14,8 @@ module RollSend {
     // waits for the app ("rca"), or the app has to check whose team it is ("rcd").
     function waiting() as Boolean {
         var q = Application.Storage.getValue("rcq");
-        return q instanceof Dictionary && Application.Storage.getValue("rca") == null && Application.Storage.getValue("rcd") == null
+        // Nor what the background has no memory for (a team of 40): that is for the app.
+        return q instanceof Dictionary && !(q.get("t") as Object).equals(Application.Storage.getValue("rcx")) && Application.Storage.getValue("rca") == null && Application.Storage.getValue("rcd") == null
             && Time.now().value() - (q.get("t") as Number) < 43200;
     }
 }
@@ -45,6 +47,8 @@ class RollService extends KakasService {
     function onRoll(code as Number, data as Dictionary or String or ByteArray or PersistedContent.Iterator or Null) as Void {
         if (code == 200 && data instanceof Dictionary) {
             Application.Storage.setValue("rca", { "q" => _q, "a" => data } as Dictionary<String, Application.PropertyValueType>);
+        } else if (code == Communications.NETWORK_RESPONSE_OUT_OF_MEMORY || code == Communications.NETWORK_RESPONSE_TOO_LARGE) {
+            Application.Storage.setValue("rcx", (_q as Dictionary).get("t") as Number);
         }
         _q = null;
         // Its many requests leave too little of the run's 30 seconds for the summary's: that is for

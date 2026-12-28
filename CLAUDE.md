@@ -17,6 +17,8 @@ pairing, installer, store and release tools were taken out here; the history has
 - `Site.mc` holds the site's public (anon) key, which the site gives to every browser. No other key
   belongs in the code.
 - Never write to the site beyond the four roll call tables, and test writes only against a fake one.
+- The app id in `manifest.xml` is this app's own. Never go back to `d67fa9…` (Doron's app in the store) or use the id
+  of a beta: the store refuses both. An update there needs the same id, a higher `version`, and the same developer key.
 - No real names, schedules or roll calls in code, tests or pictures.
 - Regenerate fonts only with `garmin/tools/make_font.py` (see Fonts below).
 
@@ -56,9 +58,16 @@ monkeyc -f monkey.jungle -d fr265 -o bin/kakas.prg -y <key.der> -w     # and eac
   app, one in the background, which has little memory. `keepMe()` keeps my own row ("rme", good for an hour):
   the company, team and arrays, and my role: `ok` may count, `all` sees the company.
 - `Direct.mc` builds the summary with the site's own queries and rules (`x-acting-company` header, the
-  company and course filters, the personal schedule in place of the others, repeats dropped). A fetch is 5
-  requests (4 in the background) and one more for active feedback forms; my own row is asked for once an hour and
+  company and course filters, the personal schedule in place of the others, repeats dropped). `Direct` itself is
+  the background's, and small: the day's events, saved at once, and then the counts, each of which may fail
+  alone. `Summary.mc` extends it for the app: tomorrow, the lists, forms, feedback and messages. Nothing that
+  only the app needs belongs in `Direct`: a class there costs the background memory. The app's fetch is 5
+  requests and one more for active feedback forms; my own row is asked for once an hour and
   the course's companies once a day, or when the user asks to refresh. Keep it so: each takes a second or more.
+  A list the site refuses keeps its last values (`without()`); no answer at all fails the whole fetch.
+- A schedule too big for the memory (-402, -403, or less than `ROOM` left in the background) is read 8 events a
+  request (`PAGES`: `e0:events->0` and on, one schedule after another), and so for the rest of that day (`paged`
+  in Storage for the background, `pagedApp` for the app).
 - `DirectRoll.mc` writes the roll call by the rules of the site's page: the first mark starts the count, an
   ended one is cleared after `auto_clear_minutes`, marks older than a newer count are dropped, and an
   ended count is logged once. The watch has no PATCH, and the Forerunner 265 sends one JSON object in a
@@ -135,6 +144,7 @@ general. Never fetch `mashov.items`: it is large and nested, and the watch could
   Every screen reads the day's events through `events()`, which leaves out prayers if the user hid
   them in the watch's menu (Storage `noPray`, off by default). The site has no field for them, so
   `isPrayer()` goes by the title, and keeps an event when in doubt.
+  The background's save is `lite`, without its events (`evs` has them); `count()` adds the counts to it.
   `Saved.summary()` and `events()` are kept in memory until `drop()`: reading Storage on every draw made
   scrolling slow. Whatever saves a summary must call `drop()`.
 - `Glance.mc`: the name of the event on now (bold) and how long is left, with a bar; or the next one;
@@ -221,6 +231,15 @@ stays open.
   a time), read long lists once, and give long work a step of its own (`DirectBase.later()`, the app only). Use
   `Rtl.split(..., max)` to stop once enough lines are wrapped. Test with 26 events on both days, 8 teams of 22, and
   long messages, with `watchdogCount` in the device's `simulator.json` lowered to 60000: all must still pass.
+  The section screens wrap a few texts in each draw and keep the lines (`SectionView.add()`), and messages are cleaned
+  one in a step (`Summary.gotText()`).
+- **The background's memory:** 64 KB on every watch, of which about 17 KB are free when a fetch starts. Up to 1.5.4 a
+  day of 12 events with open tasks, or a roll call of 22, ran out of it: the update failed or crashed, and nobody saw, as
+  it shows only in the glance. So run it for real after any change there: a release build (`-r`), Simulation > Background
+  Events, with 12, 16, 26 and 40 events a day and teams of 22 and 45, and print `System.getSystemStats().freeMemory`.
+  The roll call's answer from there is only "sent" (`ok`); a team it cannot read (over 30 or so) waits for the app (`rcx`).
+- **Midnight and clock changes:** the app fetches as soon as the day changes. Count a day by its date or from noon
+  (`dayAfter()`), and an alert from the clock now, not from midnight: a day may have 23 or 25 hours.
 - **A crash in a fetch** must not come back at each opening: `trying` in Storage is set while one runs, and if it is
   still there at the next opening, that one shows what is saved and waits 5 minutes (`MainView.initialize()`).
 - **Screen sizes:** lay things out for 454 px and scale by `screen / 454` (416 px: the Venu 2
@@ -238,7 +257,7 @@ stays open.
     in `Palette.mc` in two versions, picked by `excludeAnnotations` in `monkey.jungle`.
   - The 645 Music has no glances: it is an old-style widget, which opens on the home screen.
   - Memory: the glance and the background have 32 KB and 64 KB. Neither loads the full summary:
-    the background saves its lite one as `lite`, both saves write the glance's small copy `gl`,
+    the background saves its lite one as `lite` (no events in it), both saves write the glance's small copy `gl`,
     and `Saved.summary()` merges `lite` into `sum` for the app.
     `evs` is the whole day's events, for the app and `Alerts`; `gl` has only the
     next 6 (10 on the other watches), trimmed: the 745's glance has about 4 KB left for data. A

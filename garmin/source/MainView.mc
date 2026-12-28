@@ -199,6 +199,9 @@ class MainView extends WatchUi.View {
         var now = Time.now().value();
         var minute = Store.nowMinutes();
         if (minute != _minute) {
+            if (minute < _minute && _fails == 0) {
+                _next = 0;      // a new day: what is saved is yesterday's
+            }
             _minute = minute;
             WatchUi.requestUpdate();
         }
@@ -305,7 +308,7 @@ class MainView extends WatchUi.View {
         }
         _was = Saved.summary();
         Application.Storage.setValue("trying", true);
-        _direct = new Direct(false, _asked, method(:onDirect));
+        _direct = new Summary(_asked, method(:onDirect));
         (_direct as Direct).start();
     }
 

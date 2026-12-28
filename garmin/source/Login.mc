@@ -160,7 +160,7 @@ class DirectBase {
     protected var _out = 0;                 // requests that are out, and how many may be
     protected var _lanes = 3;
     private var _run = 0;                   // an answer to an earlier list is not for this one
-    private var _later = null;
+    private var _later as Array = [null, null];     // the last two: nothing else holds them
     private var _retried = false;           // a data call got 401 and the token was refreshed
 
     function initialize() {
@@ -257,8 +257,9 @@ class DirectBase {
     (:typecheck(disableBackgroundCheck))
     protected function later(what as Number, x) as Void {
         var context = [_run, what, x];
-        _later = new Later(self, context);
-        if (!(_later as Later).start()) {
+        var step = new Later(self, context);
+        _later = [_later[1], step];
+        if (!step.start()) {
             onAnswer(200, null, context);
         }
     }

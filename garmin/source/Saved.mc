@@ -6,7 +6,7 @@ import Toybox.Lang;
 
 module Saved {
     // The app's view: the full summary, updated by the background's lite one of the same day.
-    // A lite one from a later day replaces it, as a full one would.
+    // From a later day, the lists stay as they were until the next full one, but for the schedules.
     //
     // Reading it from flash is slow and the screens ask for it on every draw, so it is kept in
     // memory until something new is saved: drop(). (The background is another process: what
@@ -28,8 +28,12 @@ module Saved {
         if (a instanceof Dictionary && Store.sameDay(a, l)) {
             l.put("ev", Store.list(a, "ev"));
         }
-        if (!(s instanceof Dictionary) || !Store.sameDay(s, l)) {
+        if (!(s instanceof Dictionary)) {
             return l;
+        }
+        if (!Store.sameDay(s, l)) {
+            s.remove("ev");
+            s.remove("ev2");
         }
         // The locations are only in the full one.
         var full = Store.list(s, "ev");

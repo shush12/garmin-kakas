@@ -28,6 +28,9 @@ class SectionView extends ScrollView {
     private var _hits = [];      // [first row, end row, message index] for taps
     private var _open = {};      // messages opened in full, by index
     private var _ver = -1;
+    private var _wrapped as Dictionary<String, Array<String> > = {} as Dictionary<String, Array<String> >;     // each text's lines, by the text
+    private var _left = 0;       // texts this draw may still wrap
+    private var _more = false;   // the next draw has texts to wrap
     private var _tops as Array<Number> = [] as Array<Number>;    // each row's top in the column, and the end
 
     function initialize(sec as Number, event as Array?) {
@@ -120,7 +123,7 @@ class SectionView extends ScrollView {
         dc.clear();
         Ui.smooth(dc);
         var minute = Store.nowMinutes();
-        if (_rows == null || _ver != Ui.version || (_sec == 0 && minute != _minute)) {
+        if (_rows == null || _more || _ver != Ui.version || (_sec == 0 && minute != _minute)) {
             _minute = minute;
             if (_ver != Ui.version) {
                 _open = {};
@@ -187,6 +190,13 @@ class SectionView extends ScrollView {
     // ---------- the rows ----------
 
     private function build(dc as Dc) as Void {
+        // A hundred open items are too many to wrap in one go (the watchdog): a few texts in a
+        // draw, the first ones first, and the rest in the draws right after.
+        _left = 7;
+        _more = false;
+        if (_wrapped.size() > 200) {
+            _wrapped = {} as Dictionary<String, Array<String> >;
+        }
         _rows = [];
         _cards = [];
         _hits = [];
@@ -211,6 +221,9 @@ class SectionView extends ScrollView {
         for (var i = 0; i < _rows.size(); i++) {
             _height += ((_rows as Array)[i] as Array)[4] as Number;
             _tops.add(_height);
+        }
+        if (_more) {
+            WatchUi.requestUpdate();
         }
     }
 
@@ -350,7 +363,17 @@ class SectionView extends ScrollView {
     // `text` wrapped to the card's width (less `inset`), one row per line.
     private function add(dc as Dc, text as String, font, color as Number, just as Number, inset as Number) as Void {
         var h = font == Ui.fl ? 52 * _lh / 59 : px(38);
-        var lines = Rtl.wrap(dc, text, font, _column - 2 * _pad - inset);
+        var key = (font == Ui.fl ? "L" : "S") + inset + text;
+        var lines = _wrapped[key];
+        if (lines == null) {
+            if (_left == 0) {
+                _more = true;
+                return;
+            }
+            _left--;
+            lines = Rtl.wrap(dc, text, font, _column - 2 * _pad - inset);
+            _wrapped.put(key, lines);
+        }
         for (var i = 0; i < lines.size(); i++) {
             _rows.add([lines[i], font, color, just, h, inset, null, 0, 0]);
         }
