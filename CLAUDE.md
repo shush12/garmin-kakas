@@ -155,6 +155,7 @@ general. Never fetch `mashov.items`: it is large and nested, and the watch could
   The Venu and vívoactive ignore the menu's `:focus` and open at the top, so there what is over
   goes to the end of the list. The menu redraws its items on every scroll step, so `EventItem`
   works out its lines once a minute (`layout()`) and `draw()` only draws them.
+- `Later.mc`: a step of our own in a list of requests, by a timer.
 - `Swipe.mc`: a finger going sideways counts as soon as its way is clear, not when it is lifted. The
   roll call is a native menu, which cannot tell when the finger is lifted, so only a quick one opens
   it early.
@@ -214,9 +215,14 @@ stays open.
   return `false` from `onSelect`, so taps reach `onTap` and START reaches `onKey(KEY_ENTER)`.
 - **`System.getDeviceSettings()`** builds a large object: not in anything drawn often. `Ui.rect`,
   `Ui.width` and `Ui.height` have the screen's.
-- **Watchdog:** the Venu 2 is slower, and building a screen can trip the watchdog ("Code Executed
-  Too Long"). Keep per-character work small, and use `Rtl.split(..., max)` to stop once enough
-  lines are wrapped.
+- **Watchdog:** the watch closes an app that runs 240,000 instructions without a pause ("Code Executed Too Long",
+  the IQ icon with a yellow "!"). Up to 1.5.3 a day of 26 events did it in `Direct`, seconds after opening and again
+  each time, so it looked as if a swipe did. Keep per-character work small (`Direct.line()` takes plain text a run at
+  a time), read long lists once, and give long work a step of its own (`DirectBase.later()`, the app only). Use
+  `Rtl.split(..., max)` to stop once enough lines are wrapped. Test with 26 events on both days, 8 teams of 22, and
+  long messages, with `watchdogCount` in the device's `simulator.json` lowered to 60000: all must still pass.
+- **A crash in a fetch** must not come back at each opening: `trying` in Storage is set while one runs, and if it is
+  still there at the next opening, that one shows what is saved and waits 5 minutes (`MainView.initialize()`).
 - **Screen sizes:** lay things out for 454 px and scale by `screen / 454` (416 px: the Venu 2
   and FR 265; 390 px: the vívoactive 5 and 6, FR 70, 165, 170; 360 px: the Venu 2S and FR 265S).
   The Venu Sq 2 is a 320x360 rectangle: check `screenShape` wherever the round edge is kept

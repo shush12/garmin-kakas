@@ -158,6 +158,19 @@ class MainView extends WatchUi.View {
         if (last instanceof Number && Ui.live() && last <= Time.now().value()) {
             _next = last + FRESH;
         }
+        // The app died in a fetch: the same again would close it each time it is opened. What is saved
+        // shows, and the next one waits, unless the user asks for it.
+        if (Application.Storage.getValue("trying") == true) {
+            Application.Storage.deleteValue("trying");
+            if (Saved.summary() != null) {
+                _next = Time.now().value() + FRESH;
+            }
+        }
+    }
+
+    // The app closes as it should, maybe in the middle of a fetch.
+    function closed() as Void {
+        Application.Storage.deleteValue("trying");
     }
 
     function onShow() as Void {
@@ -291,6 +304,7 @@ class MainView extends WatchUi.View {
             WatchUi.requestUpdate();
         }
         _was = Saved.summary();
+        Application.Storage.setValue("trying", true);
         _direct = new Direct(false, _asked, method(:onDirect));
         (_direct as Direct).start();
     }
@@ -310,6 +324,7 @@ class MainView extends WatchUi.View {
         } else {
             failed(err);
         }
+        Application.Storage.deleteValue("trying");
     }
 
     private function succeeded(news as Boolean) as Void {
@@ -628,6 +643,7 @@ class MainDelegate extends WatchUi.BehaviorDelegate {
         } else {
             RollMenus.show(WatchUi.SLIDE_RIGHT, false);
         }
+        Swipe.after();
         return true;
     }
 

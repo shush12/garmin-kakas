@@ -19,7 +19,11 @@ class KakasApp extends Application.AppBase {
     function onStart(state as Dictionary?) as Void {
     }
 
+    (:typecheck([disableBackgroundCheck, disableGlanceCheck]))
     function onStop(state as Dictionary?) as Void {
+        if (_view != null) {
+            (_view as MainView).closed();
+        }
     }
 
     (:typecheck([disableBackgroundCheck, disableGlanceCheck]))

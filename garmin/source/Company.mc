@@ -176,28 +176,37 @@ module Company {
         return null;
     }
 
-    function people(t as Array, rows as Array<Dictionary>) as Void {
-        var here = 0;
-        var bare = [] as Array<Array>;
-        var why = [] as Array<Array>;
-        var all = 0;
+    // Who is here and who is not, in the teams `of`. Each row is read once: a company is large, and the watch
+    // stops an app that works too long at a time.
+    function people(of as Array<Array>, rows as Array<Dictionary>) as Void {
+        var place = {} as Dictionary;
+        var why = [] as Array<Array>;       // of each team: who is missing with a reason
+        for (var i = 0; i < of.size(); i++) {
+            var t = of[i];
+            place.put(t[ID], i);
+            why.add([]);
+            t[HERE] = 0;
+            t[ALL] = 0;
+            t[LIST] = [];
+        }
         for (var i = 0; i < rows.size(); i++) {
             var r = rows[i];
-            if (!(t[ID] as Object).equals(r.get("team"))) {
+            var k = r.get("team") == null ? null : place.get(r.get("team") as Object) as Number?;
+            if (k == null) {
                 continue;
             }
-            all++;
-            var on = r.get("is_present") == true;
-            var w = on ? "" : text(r.get("absence_reason"));
-            if (on) {
-                here++;
-            } else {
-                (w.length() > 0 ? why : bare).add([text(r.get("full_name")), w]);
+            var t = of[k];
+            t[ALL] = (t[ALL] as Number) + 1;
+            if (r.get("is_present") == true) {
+                t[HERE] = (t[HERE] as Number) + 1;
+                continue;
             }
+            var w = text(r.get("absence_reason"));
+            (w.length() > 0 ? why[k] : t[LIST] as Array).add([text(r.get("full_name")), w]);
         }
-        t[HERE] = here;
-        t[ALL] = all;
-        t[LIST] = (bare.addAll(why) as Array).slice(0, MOST);
+        for (var i = 0; i < of.size(); i++) {
+            of[i][LIST] = ((of[i][LIST] as Array).addAll(why[i]) as Array).slice(0, MOST);
+        }
     }
 
     function counts(rows as Array<Dictionary>) as Void {
@@ -537,7 +546,7 @@ class CompanyCall extends DirectBase {
         } else if (x != null) {
             var t = Company.team(x);
             if (t != null) {
-                Company.people(t, rows);
+                Company.people([t] as Array<Array>, rows);
             }
         } else {
             _rows = rows;
@@ -548,9 +557,7 @@ class CompanyCall extends DirectBase {
                 _counts = null;
             }
             if (_rows != null) {
-                for (var i = 0; i < (Company.teams as Array).size(); i++) {
-                    Company.people((Company.teams as Array<Array>)[i], _rows as Array<Dictionary>);
-                }
+                Company.people(Company.teams as Array<Array>, _rows as Array<Dictionary>);
                 _rows = null;
             }
             Company.changed();

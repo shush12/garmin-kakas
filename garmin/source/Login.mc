@@ -160,6 +160,7 @@ class DirectBase {
     protected var _out = 0;                 // requests that are out, and how many may be
     protected var _lanes = 3;
     private var _run = 0;                   // an answer to an earlier list is not for this one
+    private var _later = null;
     private var _retried = false;           // a data call got 401 and the token was refreshed
 
     function initialize() {
@@ -248,6 +249,17 @@ class DirectBase {
         }
         if (took(c[1] as Number, c[2], code, data)) {
             pump();
+        }
+    }
+
+    // Work of our own as a step of the list, for send(): it comes to took() like an answer, in a moment. Else
+    // it is done with the step before it, and long work at once is what the watchdog stops. In the app only.
+    (:typecheck(disableBackgroundCheck))
+    protected function later(what as Number, x) as Void {
+        var context = [_run, what, x];
+        _later = new Later(self, context);
+        if (!(_later as Later).start()) {
+            onAnswer(200, null, context);
         }
     }
 

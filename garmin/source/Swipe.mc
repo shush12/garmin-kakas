@@ -26,6 +26,12 @@ module Swipe {
         _down = false;
     }
 
+    // The screen it opens is ready. That may have taken long, and the rest of the swipe waited for it: late,
+    // it would be a BACK that closes the new screen at once.
+    function after() as Void {
+        _acted = System.getTimer();
+    }
+
     // -1: to the left, 1: to the right, once in a drag; else 0. `sure`: only a quick finger counts
     // before it is lifted (what opens cannot tell when it is).
     (:fullcolor)

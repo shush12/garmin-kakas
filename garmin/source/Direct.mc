@@ -17,6 +17,7 @@ import Toybox.Application;
 import Toybox.Communications;
 import Toybox.Lang;
 import Toybox.PersistedContent;
+import Toybox.StringUtil;
 import Toybox.System;
 import Toybox.Time;
 import Toybox.Time.Gregorian;
@@ -27,7 +28,7 @@ class Direct extends DirectBase {
 
     private const ROW = 3600;           // seconds my own row is good for
 
-    private enum { ME, COMPANIES, SCHEDULES, ARRAYS, TASKS, LISTS, POLLS, MESSAGES, PROGRESS }
+    private enum { ME, COMPANIES, SCHEDULES, ARRAYS, TASKS, LISTS, POLLS, MESSAGES, PROGRESS, TOMORROW, SAVE }
 
     private var _done as Method;         // method(err as String?) as Void
     private var _lite as Boolean;        // the background's: today only, fewer lists
@@ -39,6 +40,8 @@ class Direct extends DirectBase {
     private var _sched = null;           // the schedules, and my arrays', until both came
     private var _more = null;
     private var _sum = {} as Dictionary;
+    private var _saving = false;
+    private var _tidy as Array<Dictionary> = [{}, {}] as Array<Dictionary>;     // titles and places, by the site's text
     private var _mashov as Array<Array> = [] as Array<Array>;  // active feedback forms, [id, title]
 
     function initialize(lite as Boolean, all as Boolean, done as Method) {
@@ -57,6 +60,7 @@ class Direct extends DirectBase {
         _sched = null;
         _more = null;
         _sum = {};
+        _saving = false;
         var kept = Application.Storage.getValue("rme");
         if (!_all && kept instanceof Dictionary && kept.get("ar") != null) {
             var age = Time.now().value() - (kept.get("t") as Number);
@@ -74,7 +78,12 @@ class Direct extends DirectBase {
     }
 
     protected function next() as Void {
-        finish(null);
+        if (_lite || _saving) {
+            finish(null);
+        } else {
+            _saving = true;
+            begin([[SAVE, null]] as Array<Array>);
+        }
     }
 
     protected function send(what as Number, x) as Void {
@@ -105,6 +114,8 @@ class Direct extends DirectBase {
         } else if (what == MESSAGES) {
             get("message?select=title,content&or=" + _scope + "&or=(expires_at.is.null,expires_at.gt." + isoNow() + ")" +
                 "&is_hidden=eq.false&order=created_at.desc&limit=5", false, what, null);
+        } else if (what == TOMORROW || what == SAVE) {
+            later(what, null);
         } else {
             var ids = [];
             for (var i = 0; i < _mashov.size(); i++) {
@@ -118,6 +129,13 @@ class Direct extends DirectBase {
         var any = data as Object?;
         if (what == PROGRESS) {
             gotProgress(code, any);
+            return true;
+        } else if (what == TOMORROW) {
+            _sum.put("ev2", events(_sched as Dictionary, _more != null ? _more as Array : [], day(1)));
+            _sched = null;
+            _more = null;
+            return true;
+        } else if (what == SAVE) {
             return true;
         }
         var one = what == ME || what == SCHEDULES || what == TASKS || what == LISTS;
@@ -246,10 +264,8 @@ class Direct extends DirectBase {
         _sum.put("upd", hhmm(Store.nowMinutes()));
         _sum.put("ev", events(s, arrays, Store.today()));
         if (!_lite) {
-            _sum.put("ev2", events(s, arrays, day(1)));
+            _todo.add([TOMORROW, null]);
         }
-        _sched = null;
-        _more = null;
     }
 
     // ---------- deadlines and logistics ----------
@@ -282,6 +298,8 @@ class Direct extends DirectBase {
         _sum.put("dtl", dtl);
 
         // Logistics: by date, [DD.MM, HH:MM, title].
+        var most = _lite ? 3 : 8;
+        var many = 0;
         var lt = [] as Array;
         var la = d["logistics_task_assignment"];
         if (la instanceof Array) {
@@ -292,16 +310,29 @@ class Direct extends DirectBase {
                     continue;
                 }
                 var date = t["task_date"] instanceof String ? t["task_date"] as String : (t["due_date"] instanceof String ? t["due_date"] as String : "9999");
-                lt = insert(lt, [date, t["task_date"] instanceof String, t["time_start"], t["title"]], 0);
+                many++;
+                // Only the first ones are kept, in order.
+                var key = date.length() < 10 ? 99999999 : (date.substring(0, 4) + date.substring(5, 7) + date.substring(8, 10)).toNumber();
+                key = key == null ? 99999999 : key;
+                var at = lt.size();
+                while (at > 0 && ((lt[at - 1] as Array)[4] as Number) > key) {
+                    at--;
+                }
+                if (at < most) {
+                    put(lt, [date, t["task_date"] instanceof String, t["time_start"], t["title"], key], at);
+                    if (lt.size() > most) {
+                        lt = lt.slice(0, most);
+                    }
+                }
             }
         }
         var ltl = [];
-        for (var i = 0; i < lt.size() && i < (_lite ? 3 : 8); i++) {
+        for (var i = 0; i < lt.size(); i++) {
             var t = lt[i] as Array;
             var date = t[0] as String;
             ltl.add([t[1] == true ? date.substring(8, 10) + "." + date.substring(5, 7) : "", hhmm5(t[2]), line(t[3], 48)]);
         }
-        _sum.put("lt", lt.size());
+        _sum.put("lt", many);
         _sum.put("ltl", ltl);
     }
 
@@ -467,20 +498,50 @@ class Direct extends DirectBase {
         var now = Store.nowMinutes();
         var live = _lite && date.equals(Store.today());
         var out = [] as Array;
+        var keys = [] as Array<Number>;     // the minute each starts at
         for (var i = 0; i < rows.size(); i++) {
             var e = rows[i];
             if (!(e instanceof Dictionary) || e["hidden"] == true) {
                 continue;
             }
-            var ev = [hhmm5(e["time_start"]), hhmm5(e["time_end"]), line(e["title"], 48), _lite ? "" : line(e["location"], 32), kind(e["category"])];
+            var ev = [hhmm5(e["time_start"]), hhmm5(e["time_end"]), "", "", ""];
             if (live && Store.isOver(ev, now)) {
                 continue;
             }
-            if (!seen(out, ev)) {
-                out = insert(out, ev, 0);
+            ev[2] = tidy(0, e["title"], 48);
+            // After what starts before it, or with it. From the end: they mostly come in order.
+            var key = Store.minutes(ev[0]);
+            var at = keys.size();
+            while (at > 0 && keys[at - 1] > key) {
+                at--;
             }
+            var twice = false;
+            for (var j = at - 1; j >= 0 && keys[j] == key && !twice; j--) {
+                var o = out[j] as Array;
+                twice = (ev[1] as String).equals(o[1]) && (ev[2] as String).equals(o[2]);
+            }
+            if (twice) {
+                continue;
+            }
+            ev[3] = _lite ? "" : tidy(1, e["location"], 32);
+            ev[4] = kind(e["category"]);
+            put(out, ev, at);
+            put(keys, key, at);
         }
         return out.size() > max ? out.slice(0, max) : out;
+    }
+
+    // line(), for what comes again and again in a schedule.
+    private function tidy(kind as Number, v, max as Number) as String {
+        if (!(v instanceof String)) {
+            return "";
+        }
+        var had = _tidy[kind].get(v);
+        if (had == null) {
+            had = line(v, max);
+            _tidy[kind].put(v, had);
+        }
+        return had as String;
     }
 
     // One letter from the site's category.
@@ -496,16 +557,6 @@ class Direct extends DirectBase {
         if (c.find("ל\"ע") != null || c.find("ל.ע") != null) { return "l"; }
         if (c.find("שגרה") != null) { return "r"; }
         return "";
-    }
-
-    private function seen(out as Array, ev as Array) as Boolean {
-        for (var j = 0; j < out.size(); j++) {
-            var o = out[j] as Array;
-            if ((ev[0] as String).equals(o[0]) && (ev[1] as String).equals(o[1]) && (ev[2] as String).equals(o[2])) {
-                return true;
-            }
-        }
-        return false;
     }
 
     // The events of every row of `rows` dated `date`.
@@ -540,32 +591,12 @@ class Direct extends DirectBase {
 
     // ---------- helpers ----------
 
-    // A copy of `arr` with `item` put after the items whose String at `idx` is not greater.
-    private function insert(arr as Array, item as Array, idx as Number) as Array {
-        var key = item[idx] as String;
-        var pos = arr.size();
-        for (var i = 0; i < arr.size(); i++) {
-            if (before(key, (arr[i] as Array)[idx] as String)) {
-                pos = i;
-                break;
-            }
+    private function put(arr as Array, item, at as Number) as Void {
+        arr.add(item);
+        for (var i = arr.size() - 1; i > at; i--) {
+            arr[i] = arr[i - 1];
         }
-        var res = arr.slice(0, pos);
-        res.add(item);
-        res.addAll(arr.slice(pos, null));
-        return res;
-    }
-
-    // a < b, by character codes ("" first).
-    private function before(a as String, b as String) as Boolean {
-        var x = a.toCharArray();
-        var y = b.toCharArray();
-        for (var i = 0; i < x.size() && i < y.size(); i++) {
-            if (x[i] != y[i]) {
-                return x[i].toNumber() < y[i].toNumber();
-            }
-        }
-        return x.size() < y.size();
+        arr[at] = item;
     }
 
     private function day(offset as Number) as String {
@@ -599,7 +630,8 @@ class Direct extends DirectBase {
 
     // Text for the watch, on one line: tags dropped, entities decoded (named and numeric),
     // links as "(קישור)", emoji dropped, white space collapsed, an ellipsis if cut. Reads at most
-    // SCAN characters, since per-character work is what trips the watchdog.
+    // SCAN characters, and takes plain text a run at a time: work on each character is what trips the
+    // watchdog, on a day with many events.
     private function line(v, max as Number) as String {
         if (!(v instanceof String)) {
             return "";
@@ -609,53 +641,63 @@ class Direct extends DirectBase {
             src = src.substring(0, SCAN);
         }
         var c = src.toCharArray();
+        var n = c.size();
         var out = "";
         var i = 0;
-        var cut = false;
-        while (i < c.size()) {
-            if (out.length() >= max) {
-                cut = true;
-                break;
-            }
-            var ch = c[i];
-            var n = ch.toNumber();
-            if (ch == '<') {
-                while (i < c.size() && c[i] != '>') {
+        while (i < n && out.length() < max) {
+            // Letters, digits, signs, and a space after one of them.
+            var from = i;
+            var to = i + max - out.length();
+            to = to > n ? n : to;
+            while (i < to) {
+                var u = c[i].toNumber();
+                if (u >= 0x5D0 && u <= 0x5EA) {
+                    i++;
+                } else if (u == 0x20) {
+                    if (i == from || c[i - 1] == ' ') {
+                        break;
+                    }
+                    i++;
+                } else if (u < 0x20 || u == 0x26 || u == 0x3C || u == 0xA0 || u == 0x200D || u >= 0x2100 || ((u == 0x68 || u == 0x77) && link(c, i))) {
+                    break;
+                } else {
                     i++;
                 }
-                out = space(out);
-                i++;
+            }
+            if (i > from) {
+                out += StringUtil.charArrayToString(c.slice(from, i) as Array<Char>);
                 continue;
             }
-            if (ch == '&') {
-                var j = i + 1;
+            var ch = c[i];
+            i++;
+            if (ch == '<') {
+                var end = c.slice(i, null).indexOf('>');
+                i = end < 0 ? n : i + end + 1;
+                out = space(out);
+            } else if (ch == '&') {
+                var j = i;
                 var ent = "";
-                while (j < c.size() && j < i + 10 && c[j] != ';') {
+                while (j < n && j < i + 9 && c[j] != ';') {
                     ent += c[j];
                     j++;
                 }
-                if (j < c.size() && c[j] == ';') {
+                if (j < n && c[j] == ';') {
                     out += entity(ent);
                     i = j + 1;
-                    continue;
+                } else {
+                    out += "&";
                 }
-            }
-            if ((ch == 'h' || ch == 'w') && link(c, i)) {
-                while (i < c.size() && c[i] != ' ' && c[i] != '<' && c[i] != '\n' && c[i] != '"') {
+            } else if (ch == 'h' || ch == 'w') {
+                while (i < n && c[i] != ' ' && c[i] != '<' && c[i] != '\n' && c[i] != '"') {
                     i++;
                 }
                 out = space(out) + "(קישור)";
-                continue;
-            }
-            if (ch == '\n' || ch == '\r' || ch == '\t' || ch == ' ' || n == 0xA0) {
+            } else if (ch == '\n' || ch == '\r' || ch == '\t' || ch == ' ' || ch.toNumber() == 0xA0) {
                 out = space(out);
-            } else if (!(n >= 0x2100 || n == 0x200D || (n >= 0xFE00 && n <= 0xFE0F) || (n >= 0x1F000))) {
-                out += ch;
             }
-            i++;
         }
         out = trim(out);
-        if (cut || src.length() < (v as String).length()) {
+        if (i < n || src.length() < (v as String).length()) {
             return trim(out.length() > max - 1 ? out.substring(0, max - 1) : out) + "…";
         }
         return out;
@@ -663,6 +705,9 @@ class Direct extends DirectBase {
 
     // "http://", "https://" or "www." at `i`.
     private function link(c as Array<Char>, i as Number) as Boolean {
+        if (i + 1 >= c.size() || c[i + 1] != (c[i] == 'h' ? 't' : 'w')) {
+            return false;
+        }
         var s = "";
         for (var k = i; k < c.size() && k < i + 8; k++) {
             s += c[k];
