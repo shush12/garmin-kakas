@@ -165,7 +165,8 @@ general. Never fetch `mashov.items`: it is large and nested, and the watch could
   The Venu and vívoactive ignore the menu's `:focus` and open at the top, so there what is over
   goes to the end of the list. The menu redraws its items on every scroll step, so `EventItem`
   works out its lines once a minute (`layout()`) and `draw()` only draws them.
-- `Later.mc`: a step of our own in a list of requests, by a timer.
+- `Ticks.mc`: the app's one timer, for the clock, what is to run in a moment, and `Later`, a step of our own in a list
+  of requests. Never start another `Timer` but for a glide.
 - `Swipe.mc`: a finger going sideways counts as soon as its way is clear, not when it is lifted. The
   roll call is a native menu, which cannot tell when the finger is lifted, so only a quick one opens
   it early.
@@ -219,8 +220,16 @@ stays open.
 
 - **Events that end at midnight or later** ("22:00" to "00:00"): use `Store.end()` or `endOf()`,
   never `minutes(e[1])`, or they count as over all day.
-- **Timers:** some watches allow only three at once. `MainView`'s clock always runs, and redraws the
-  other screens when the minute changes, so they need none of their own but for a glide.
+- **Timers:** a watch allows three at once, the Forerunner 265 too, and one more closes the app: "Too Many Timers Error"
+  is not an exception, so no `try` helps. Up to 1.6.0 opening the roll call while a fetch was in its own steps did it.
+  Everything but a glide waits in `Ticks`; `MainView`'s clock is there, and redraws the other screens each minute.
+- **The phone's queue:** with too many requests out, `makeWebRequest()` answers `BLE_QUEUE_FULL` before it returns, and
+  without the request's `:context`, so a callback that expects one closes the app ("Not Enough Arguments Error"). `Reply`
+  holds the context instead, and `DirectBase.pump()` is safe to be answered in the middle. To see it: open the roll call
+  while a fetch runs, with `lag` in the fake site.
+- **What people type:** names have spaces before them, or are only spaces, empty or null. `Rtl.split()` of an empty text
+  has no lines: never take its `[0]` unchecked. Test the roll call with such names, reasons too.
+- **A quote in a name:** the simulator puts a `"` in a request's JSON as it is, and the site refuses it. Not known on a watch.
 - **Taps vs START:** a `BehaviorDelegate` sends a tap to `onSelect` before `onTap`. The delegates
   return `false` from `onSelect`, so taps reach `onTap` and START reaches `onKey(KEY_ENTER)`.
 - **`System.getDeviceSettings()`** builds a large object: not in anything drawn often. `Ui.rect`,
@@ -231,6 +240,7 @@ stays open.
   a time), read long lists once, and give long work a step of its own (`DirectBase.later()`, the app only). Use
   `Rtl.split(..., max)` to stop once enough lines are wrapped. Test with 26 events on both days, 8 teams of 22, and
   long messages, with `watchdogCount` in the device's `simulator.json` lowered to 60000: all must still pass.
+  `CompanyView` lays out 16 names in a draw and goes on in the next (`lines()`), and draws only what shows (`below()`).
   The section screens wrap a few texts in each draw and keep the lines (`SectionView.add()`), and messages are cleaned
   one in a step (`Summary.gotText()`).
 - **The background's memory:** 64 KB on every watch, of which about 17 KB are free when a fetch starts. Up to 1.5.4 a

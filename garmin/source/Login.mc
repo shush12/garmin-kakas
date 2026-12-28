@@ -7,6 +7,7 @@ import Toybox.Application;
 import Toybox.Communications;
 import Toybox.Lang;
 import Toybox.PersistedContent;
+import Toybox.System;
 import Toybox.Time;
 
 (:background, :glance)
@@ -151,6 +152,8 @@ class Refresh {
 // when all of them are done (next()).
 (:background)
 class DirectBase {
+    private const AGAIN = -1;               // no request: the wait for room in the phone's queue is over
+
     var since = 0;                          // when the last request was sent, or answered
     var dead = false;                       // given up on: an answer that still comes is not used
 
@@ -160,7 +163,9 @@ class DirectBase {
     protected var _out = 0;                 // requests that are out, and how many may be
     protected var _lanes = 3;
     private var _run = 0;                   // an answer to an earlier list is not for this one
-    private var _later as Array = [null, null];     // the last two: nothing else holds them
+    private var _pumping = false;           // sending: an answer may come before that returns
+    private var _on = false;                // the list has not ended, well or not
+    private var _full = 0;                  // times the phone's queue had no room for even one
     private var _retried = false;           // a data call got 401 and the token was refreshed
 
     function initialize() {
@@ -202,24 +207,31 @@ class DirectBase {
     protected function begin(todo as Array<Array>) as Void {
         stop();
         _todo = todo;
+        _on = true;
         pump();
     }
 
     // Answers that still come are not waited for.
     protected function stop() as Void {
         _run++;
+        _on = false;
         _out = 0;
         _todo = [] as Array<Array>;
     }
 
     private function pump() as Void {
+        if (_pumping) {
+            return;         // the loop below goes on
+        }
+        _pumping = true;
         while (_out < _lanes && _todo.size() > 0) {
             var it = _todo[0];
             _todo = _todo.slice(1, null);
             _out++;
             send(it[0] as Number, it[1]);
         }
-        if (_out == 0) {
+        _pumping = false;
+        if (_out == 0 && _on) {
             next();
         }
     }
@@ -231,9 +243,20 @@ class DirectBase {
         }
         since = Time.now().value();
         _out--;
-        if (code == Communications.BLE_QUEUE_FULL && _out > 0) {
-            _lanes = _out;          // too many at once for this phone: wait for the others
+        if (c[1] == AGAIN) {
+            pump();
+            return;
+        }
+        if (code == Communications.BLE_QUEUE_FULL && (_out > 0 || (_full < 30 && System.getSystemStats().totalMemory > 100000))) {
             _todo = ([[c[1], c[2]]] as Array<Array>).addAll(_todo) as Array<Array>;
+            // (The background, by its memory, has no timers to wait with.)
+            _lanes = _out;          // too many at once for this phone: wait for the others
+            if (_out == 0) {
+                _full++;            // all of them another one's (the summary's, while the roll call opens)
+                _lanes = 1;
+                _out = 1;
+                later(AGAIN, null);
+            }
             return;
         }
         if (code == 401 && quiet()) {
@@ -256,12 +279,7 @@ class DirectBase {
     // it is done with the step before it, and long work at once is what the watchdog stops. In the app only.
     (:typecheck(disableBackgroundCheck))
     protected function later(what as Number, x) as Void {
-        var context = [_run, what, x];
-        var step = new Later(self, context);
-        _later = [_later[1], step];
-        if (!step.start()) {
-            onAnswer(200, null, context);
-        }
+        Ticks.start(null, what == AGAIN ? 500 : Ticks.LEAST, new Later(self, [_run, what, x]), :go, false);
     }
 
     protected function uid() as String {
@@ -293,8 +311,8 @@ class DirectBase {
             h.put("Prefer", prefer);
         }
         Communications.makeWebRequest(Site.URL + path, body,
-            { :method => how, :headers => h, :responseType => Communications.HTTP_RESPONSE_CONTENT_TYPE_JSON, :context => [_run, what, x] },
-            method(:onAnswer));
+            { :method => how, :headers => h, :responseType => Communications.HTTP_RESPONSE_CONTENT_TYPE_JSON },
+            new Reply(self, [_run, what, x]).method(:onAnswer));
     }
 
     // ---------- my own row: company, team, arrays, and my role ----------
@@ -331,5 +349,23 @@ class DirectBase {
         };
         Application.Storage.setValue("rme", user as Dictionary<String, Application.PropertyValueType>);
         return user;
+    }
+}
+
+// Takes one request's answer, and says whose it is. Not with the request's own `:context`: when the phone's
+// queue is full, the watch answers at once, before makeWebRequest() returns, and leaves the context out. A
+// callback that expects it closes the app then ("Not Enough Arguments Error").
+(:background)
+class Reply {
+    private var _to as DirectBase;
+    private var _context as Array;
+
+    function initialize(to as DirectBase, context as Array) {
+        _to = to;
+        _context = context;
+    }
+
+    function onAnswer(code as Number, data as Dictionary or String or ByteArray or PersistedContent.Iterator or Null) as Void {
+        _to.onAnswer(code, data, _context);
     }
 }

@@ -203,7 +203,8 @@ module Rtl {
 
     // The first line of `s` within `width`, always with an ellipsis at its end.
     function cut(dc as Dc, s as String, font, width as Number) as String {
-        var first = split(dc, s, font, width - dc.getTextWidthInPixels("…", font), 1)[0];
+        var lines = split(dc, s, font, width - dc.getTextWidthInPixels("…", font), 1);
+        var first = lines.size() > 0 ? lines[0] : "";
         var heb = hasHeb(s);
         // Not "a · b · …": drop a separator left at the end.
         if (first.length() > 2 && first.substring(first.length() - 2, first.length()).equals(" ·")) {

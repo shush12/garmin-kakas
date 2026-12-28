@@ -538,6 +538,7 @@ class DirectRoll extends DirectBase {
             var r = _rows[i];
             var u = r.get("user_id") != null ? names.get(r.get("user_id")) as Array? : null;
             var name = u != null && (u[0] as String).length() > 0 ? u[0] as String : clean(r.get("full_name"));
+            name = name.length() > 0 ? name : "בלי שם";
             var p = [r["id"], name, r.get("is_present") == true && !over ? 1 : 0, clean(r.get("absence_reason")), u != null ? u[1] : 0];
             // By name.
             var key = name.toCharArray();

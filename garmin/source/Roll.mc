@@ -13,7 +13,6 @@ import Toybox.Lang;
 import Toybox.PersistedContent;
 import Toybox.System;
 import Toybox.Time;
-import Toybox.Timer;
 import Toybox.WatchUi;
 
 module Roll {
@@ -43,7 +42,6 @@ module Roll {
     var _got = 0;           // when the list came
     var _main = null;
     var _in = null;         // gets the answers
-    var _timer = null;
     var _direct = null;     // the request (DirectRoll.mc)
     var _code = 0;          // the last answer's
     var _turned = -10000;   // when a screen of the roll call last opened or closed
@@ -190,11 +188,7 @@ module Roll {
         if (_in == null) {
             _in = new RollAnswer();
         }
-        if (_timer == null) {
-            _timer = new Timer.Timer();
-        }
-        (_timer as Timer.Timer).stop();
-        (_timer as Timer.Timer).start((_in as RollAnswer).method(:onSoon), ms, false);
+        Ticks.start(:soon, ms, _in as RollAnswer, :onSoon, false);
     }
 
     // The site clears an ended count after a while (15 minutes, unless set there).
@@ -851,6 +845,9 @@ module RollMenus {
     // My team's list, or the whole company.
     function show(slide as WatchUi.SlideType, instead as Boolean) as Void {
         var all = Company.on();
+        if (Roll._main != null) {
+            (Roll._main as MainView).giveWay();
+        }
         var view = all ? company() : open();
         var delegate = all ? new CompanyDelegate(view as CompanyView) : new RollDelegate(false);
         Roll.turned();

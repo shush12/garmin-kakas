@@ -202,11 +202,16 @@ module Company {
                 continue;
             }
             var w = text(r.get("absence_reason"));
-            (w.length() > 0 ? why[k] : t[LIST] as Array).add([text(r.get("full_name")), w]);
+            (w.length() > 0 ? why[k] : t[LIST] as Array).add([person(r.get("full_name")), w]);
         }
         for (var i = 0; i < of.size(); i++) {
             of[i][LIST] = ((of[i][LIST] as Array).addAll(why[i]) as Array).slice(0, MOST);
         }
+    }
+
+    function person(v) as String {
+        var s = text(v);
+        return s.length() > 0 ? s : "בלי שם";
     }
 
     function counts(rows as Array<Dictionary>) as Void {
@@ -270,8 +275,11 @@ module Company {
         var out = [] as Array<String>;
         while (lead.length() > 0) {
             var i = lead.find(" · ") as Number?;
-            out.add(i == null ? lead : lead.substring(0, i) as String);
-            lead = i == null ? "" : lead.substring(i + 3, lead.length()) as String;
+            var one = text(i == null ? lead : lead.substring(0, i));
+            if (one.length() > 0) {
+                out.add(one);
+            }
+            lead = i == null || i + 3 >= lead.length() ? "" : lead.substring(i + 3, lead.length()) as String;
         }
         return out;
     }
@@ -283,6 +291,9 @@ module Company {
             return Rtl.line(lead);
         }
         var all = names(lead);
+        if (all.size() == 0) {
+            return "";
+        }
         var first = "";
         for (var i = 0; i < all.size(); i++) {
             var k = all[i].find(" ") as Number?;
@@ -292,7 +303,8 @@ module Company {
         if (dc.getTextWidthInPixels(first, Ui.fs) > w) {
             first = all[0] + (all.size() > 1 ? " +" + (all.size() - 1) : "");
         }
-        return Rtl.line(Rtl.split(dc, first, Ui.fs, w, 1)[0]);
+        var lines = Rtl.split(dc, first, Ui.fs, w, 1);
+        return lines.size() > 0 ? Rtl.line(lines[0]) : "";
     }
 
     // The same in full, in lines of up to LINE letters, for the team's page. By letters and not by width, as
@@ -329,8 +341,15 @@ module Company {
         return out;
     }
 
+    // As the site shows it: people do write a space before a name.
     function text(v) as String {
         var s = v == null ? "" : v.toString();
+        while (s.length() > 0 && " ".equals(s.substring(0, 1))) {
+            s = s.substring(1, s.length()) as String;
+        }
+        while (s.length() > 0 && " ".equals(s.substring(s.length() - 1, s.length()))) {
+            s = s.substring(0, s.length() - 1) as String;
+        }
         return s.length() > 60 ? s.substring(0, 60) as String : s;
     }
 
@@ -583,6 +602,18 @@ class CompanyView extends ScrollView {
     private var _rows as Array<Array> = [] as Array<Array>;     // the teams: [middle, team, lines, their colour, mark, its colour]
     private var _tall as Number = 88;           // a team's row
     private var _focus = -1;            // the row picked with the buttons
+    private const NAMES = 16;           // how many names a draw may lay out
+    private const LEAST = 8;            // and in one part: more than a line has
+    private var _made as Dictionary = {};       // each team's names in lines, by team: [the names, the lines]
+    private var _short as Dictionary = {};      // the teams' rows, ready to draw, by their text
+    private var _left = 0;              // names this draw may still lay out
+    private var _more = false;          // the next one has some
+    private var _whole = 0;             // how many names are in all the lines of join() but the last
+    // What there is to lay out: teams with anyone in them, those not counted yet, and [team, names with no reason, these as text].
+    private var _teams as Array<Array> = [] as Array<Array>;
+    private var _idle as Array<String> = [] as Array<String>;
+    private var _bare as Array<Array> = [] as Array<Array>;
+    private var _n = 0;                 // how many names in all
 
     function initialize() {
         ScrollView.initialize();
@@ -619,6 +650,7 @@ class CompanyView extends ScrollView {
     private function join(dc as Dc, names as Array<String>, w as Number) as Array<String> {
         var out = [] as Array<String>;
         var cur = "";
+        _whole = 0;
         for (var i = 0; i < names.size(); i++) {
             var both = cur.length() > 0 ? cur + " · " + names[i] : names[i];
             if (dc.getTextWidthInPixels(both, Ui.fs) <= w) {
@@ -628,10 +660,12 @@ class CompanyView extends ScrollView {
             if (cur.length() > 0) {
                 out.add(Rtl.line(cur));
             }
+            _whole = i;
             cur = names[i];
             if (dc.getTextWidthInPixels(cur, Ui.fs) > w) {
                 out.addAll(Rtl.wrap(dc, cur, Ui.fs, w));
                 cur = "";
+                _whole = i + 1;
             }
         }
         if (cur.length() > 0) {
@@ -640,36 +674,101 @@ class CompanyView extends ScrollView {
         return out;
     }
 
-    private function build(dc as Dc) as Void {
+    // The same for a team, kept: with most of a company missing it is hundreds of names, too many to lay out in
+    // one draw (the watchdog). So some in each, and until they are done the team has the lines it had before.
+    private function lines(dc as Dc, id, names as Array<String>, key as String, w as Number) as Array<String> {
+        var it = _made.get(id) as Array?;       // [the names, the lines, how many names are in them, the lines before]
+        if (it == null || !key.equals(it[0])) {
+            it = [key, [] as Array<String>, 0, it == null ? null : (it[3] != null ? it[3] : it[1])] as Array;
+            _made.put(id, it);
+        }
+        var i = it[2] as Number;
+        if (i < names.size() && _left > 0) {
+            // A part ends with a full line, or with the names: the line it stopped in is made again.
+            var part = names.slice(i, i + (_left > LEAST ? _left : LEAST));
+            var rows = join(dc, part, w);
+            var all = i + part.size() >= names.size();
+            if (!all && rows.size() > 1 && _whole < part.size()) {
+                rows = rows.slice(0, -1);
+                i += _whole;
+            } else {
+                i += part.size();
+            }
+            _left -= part.size();
+            (it[1] as Array<String>).addAll(rows);
+            it[2] = i;
+            if (all) {
+                it[3] = null;
+            }
+        }
+        if (i < names.size()) {
+            _more = true;
+        }
+        return (it[3] != null ? it[3] : it[1]) as Array<String>;
+    }
+
+    // One line of a team's row, kept.
+    private function brief(dc as Dc, s as String, w as Number, lead as Boolean) as String {
+        var key = (lead ? "L" : "T") + s;
+        var out = _short.get(key) as String?;
+        if (out == null) {
+            if (_left <= 0) {
+                _more = true;
+                return "";
+            }
+            if (_short.size() > 200) {
+                _short = {};
+            }
+            _left -= 4;         // about the work of four names
+            out = lead ? Company.short(dc, s, w) : Rtl.fit(dc, s, Ui.fs, w);
+            _short.put(key, out);
+        }
+        return out;
+    }
+
+    private function gather() as Void {
         _old = false;
-        _texts = [] as Array<Array>;
-        _parts = [] as Array<Array>;
-        _rows = [] as Array<Array>;
-        _card = null;
         // Teams with nobody in them are left out, once that is known.
-        var teams = [] as Array<Array>;
-        var idle = [] as Array<String>;
-        var bare = [] as Array<Array>;      // [team, names]
-        var n = 0;
+        _teams = [] as Array<Array>;
+        _idle = [] as Array<String>;
+        _bare = [] as Array<Array>;
+        _n = 0;
         for (var i = 0; Company.teams != null && i < (Company.teams as Array).size(); i++) {
             var t = (Company.teams as Array<Array>)[i];
             var all = t[Company.ALL] as Number;
             if (all == 0) {
                 continue;
             }
-            teams.add(t);
+            _teams.add(t);
             if (all > 0 && Company.idle(t)) {
-                idle.add(t[Company.NAME] as String);    // everyone is missing there: that says nothing
+                _idle.add(t[Company.NAME] as String);    // everyone is missing there: that says nothing
             } else if (Company.unexplained(t)) {
                 var names = [] as Array<String>;
                 var list = t[Company.LIST] as Array<Array>;
                 for (var k = 0; k < list.size() && (list[k][1] as String).length() == 0; k++) {
                     names.add(list[k][0] as String);
                 }
-                n += names.size();
-                bare.add([t, names]);
+                _n += names.size();
+                _bare.add([t, names, names.toString()]);
             }
         }
+    }
+
+    private function build(dc as Dc) as Void {
+        _left = NAMES;
+        if (_old) {
+            gather();
+            _left = NAMES / 2;
+        }
+        _more = false;
+        _texts = [] as Array<Array>;
+        _parts = [] as Array<Array>;
+        _rows = [] as Array<Array>;
+        _card = null;
+        var teams = _teams;
+        var idle = _idle;
+        var bare = _bare;
+        var n = _n;
         var known = teams.size() > 0 && Company.sum()[1] > 0;
         var none = known && idle.size() == teams.size();
         var first = text(Ui.rect ? px(10) : px(36), Rtl.line("הצוותים"), Ui.fl, Ui.ACCENT, false);
@@ -704,6 +803,7 @@ class CompanyView extends ScrollView {
         }
         y += px(12);
         var w = right() - left() - 2 * px(24);
+        var h = RollDraw.step();
         if (bare.size() > 0) {
             var top = y;
             y += px(12);
@@ -712,10 +812,11 @@ class CompanyView extends ScrollView {
                 var from = y;
                 // While a team is counted, who was not marked yet is missing too.
                 var busy = t[Company.STARTED] != 0 && t[Company.ENDED] == 0;
-                y = text(y, Rtl.fit(dc, t[Company.NAME] + (busy ? " · עוד סופרים" : ""), Ui.fs, w), Ui.fs, Ui.ACCENT, true);
-                var lines = join(dc, bare[i][1] as Array<String>, w);
-                for (var k = 0; k < lines.size(); k++) {
-                    y = text(y, lines[k], Ui.fs, Graphics.COLOR_WHITE, true);
+                y = text(y, brief(dc, t[Company.NAME] + (busy ? " · עוד סופרים" : ""), w, false), Ui.fs, Ui.ACCENT, true);
+                var rows = lines(dc, t[Company.ID], bare[i][1] as Array<String>, bare[i][2] as String, w);
+                for (var k = 0; k < rows.size(); k++) {
+                    _texts.add([y + h / 2, rows[k], Ui.fs, Graphics.COLOR_WHITE, true]);
+                    y += h;
                 }
                 y += px(12);
                 _parts.add([from, y, t[Company.ID]]);
@@ -748,7 +849,7 @@ class CompanyView extends ScrollView {
         var top = t[Company.NAME] + (all < 0 ? "" : " · " + t[Company.HERE] + "/" + all);
         var mark = all < 0 || Company.idle(t) ? RollDraw.EMPTY : (n == 0 ? RollDraw.TICK : n);
         _rows.add([mid, t[Company.ID],
-            [Rtl.fit(dc, top, Ui.fs, w), lead.length() > 0 ? Company.short(dc, lead, w) : Rtl.fit(dc, all < 0 ? "טוען…" : Company.state(t), Ui.fs, w)],
+            [brief(dc, top, w, false), brief(dc, lead.length() > 0 ? lead : (all < 0 ? "טוען…" : Company.state(t)), w, lead.length() > 0)],
             lead.length() > 0 ? Ui.ACCENT : Graphics.COLOR_LT_GRAY, mark,
             mark == RollDraw.EMPTY ? Graphics.COLOR_LT_GRAY : (n == 0 ? Ui.NOW : (Company.unexplained(t) ? Ui.MISSING : Ui.WARN))]);
     }
@@ -762,14 +863,32 @@ class CompanyView extends ScrollView {
         return Ui.width - left();
     }
 
+    // The first of a list, from top to bottom, that is lower than `y`: there may be hundreds of lines.
+    private function below(list as Array<Array>, y as Number) as Number {
+        var a = 0;
+        var b = list.size();
+        while (a < b) {
+            var m = (a + b) / 2;
+            if ((list[m][0] as Number) > y) {
+                b = m;
+            } else {
+                a = m + 1;
+            }
+        }
+        return a;
+    }
+
     function onUpdate(dc as Dc) as Void {
         _top = 0;
         _bottom = dc.getHeight();
         dc.setColor(Graphics.COLOR_WHITE, Graphics.COLOR_BLACK);
         dc.clear();
         Ui.smooth(dc);
-        if (_old) {
+        if (_old || _more) {
             build(dc);
+            if (_more) {
+                WatchUi.requestUpdate();
+            }
         }
         clamp();
         var mid = Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER;
@@ -791,24 +910,26 @@ class CompanyView extends ScrollView {
             dc.setColor(Company._fails > 0 && !Company.busy ? Ui.WARN : Graphics.COLOR_LT_GRAY, Graphics.COLOR_TRANSPARENT);
             dc.drawText(Ui.width / 2, _noteY - _offset, Ui.fs, Rtl.line(_note), mid);
         }
-        for (var i = 0; i < _texts.size(); i++) {
+        for (var i = below(_texts, _offset - step); i < _texts.size(); i++) {
             var t = _texts[i];
             var y = (t[0] as Number) - _offset;
-            if (y > -step && y < _bottom + step) {
-                dc.setColor(t[3] as Number, Graphics.COLOR_TRANSPARENT);
-                dc.drawText(t[4] ? right() - px(24) : Ui.width / 2, y, t[2], t[1] as String, t[4] ? side : mid);
+            if (y >= _bottom + step) {
+                break;
             }
+            dc.setColor(t[3] as Number, Graphics.COLOR_TRANSPARENT);
+            dc.drawText(t[4] ? right() - px(24) : Ui.width / 2, y, t[2], t[1] as String, t[4] ? side : mid);
         }
-        for (var i = 0; i < _rows.size(); i++) {
+        for (var i = below(_rows, _offset - _tall / 2); i < _rows.size(); i++) {
             var t = _rows[i];
             var y = (t[0] as Number) - _offset;
-            if (y > -_tall / 2 && y < _bottom + _tall / 2) {
-                if (i == _focus) {
-                    dc.setColor(Palette.CARD_FOCUS, Graphics.COLOR_TRANSPARENT);
-                    dc.fillRoundedRectangle(left(), y - _tall / 2, right() - left(), _tall, px(18));
-                }
-                RollDraw.row(dc, y, t[2] as Array<String>, 1, t[3] as Number, t[4] as Number, t[5] as Number);
+            if (y >= _bottom + _tall / 2) {
+                break;
             }
+            if (i == _focus) {
+                dc.setColor(Palette.CARD_FOCUS, Graphics.COLOR_TRANSPARENT);
+                dc.fillRoundedRectangle(left(), y - _tall / 2, right() - left(), _tall, px(18));
+            }
+            RollDraw.row(dc, y, t[2] as Array<String>, 1, t[3] as Number, t[4] as Number, t[5] as Number);
         }
         drawScrollbar(dc, _bottom);
     }

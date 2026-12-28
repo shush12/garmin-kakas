@@ -13,7 +13,6 @@ import Toybox.Lang;
 import Toybox.PersistedContent;
 import Toybox.System;
 import Toybox.Time;
-import Toybox.Timer;
 import Toybox.WatchUi;
 
 // Colours, fonts and icons the screens share.
@@ -144,7 +143,7 @@ class MainView extends WatchUi.View {
     private var _home as Home;
     private var _direct = null;  // the fetch (Direct.mc) while it runs
     private var _was = null;     // the summary before it
-    private var _clock = null;
+    private var _clock as Boolean = false;
     private var _frame as Frame = new Frame();
     private var _shown as Number = 0;       // since when the home screen shows, by the timer; 0: it does not
     private var _menu = null;    // the schedule, while it is open: a new summary refills it
@@ -175,10 +174,10 @@ class MainView extends WatchUi.View {
 
     function onShow() as Void {
         _menu = null;
-        if (_clock == null) {
+        if (!_clock) {
             // Runs while the app is open, under the other screens as well.
-            _clock = new Timer.Timer();
-            _clock.start(method(:tick), 3000, true);
+            _clock = true;
+            Ticks.start(:clock, 3000, self, :tick, true);
         }
         tick();     // on opening, fetches; later only if it is time to
         _shown = System.getTimer();
@@ -276,6 +275,13 @@ class MainView extends WatchUi.View {
     }
 
     // ---------- network ----------
+
+    // The roll call opened: its requests before a fetch's.
+    function giveWay() as Void {
+        if (_direct != null) {
+            (_direct as Summary).giveWay();
+        }
+    }
 
     // The user asks for new data, or to try signing in again.
     function refresh() as Void {

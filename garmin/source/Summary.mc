@@ -14,6 +14,7 @@ import Toybox.Time.Gregorian;
 class Summary extends Direct {
     private var _all as Boolean;         // the user asked: what is kept is asked again too
     private var _saving = false;
+    private var _slow = false;
     private var _mashov as Array<Array> = [] as Array<Array>;  // active feedback forms, [id, title]
     private var _texts as Array = [];                          // messages still to clean
 
@@ -23,6 +24,12 @@ class Summary extends Direct {
         _lanes = 3;
         _bg = false;
         _max = 30;
+    }
+
+    // The roll call opened, and the user waits for that: one at a time.
+    function giveWay() as Void {
+        _slow = true;
+        _lanes = 1;
     }
 
     function ready() as Void {
@@ -142,7 +149,7 @@ class Summary extends Direct {
     }
 
     protected function rest() as Void {
-        _lanes = 3;
+        _lanes = _slow ? 1 : 3;
         var todo = schedules();
         if (_paged) {
             _lanes = 1;         // in their order
