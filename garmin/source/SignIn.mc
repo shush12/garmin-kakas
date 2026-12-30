@@ -9,6 +9,7 @@ import Toybox.Cryptography;
 import Toybox.Lang;
 import Toybox.PersistedContent;
 import Toybox.StringUtil;
+import Toybox.System;
 import Toybox.Time;
 
 module SignIn {
@@ -24,24 +25,25 @@ module SignIn {
         Communications.registerForOAuthMessages((_in as SignInAnswer).method(:onMessage));
     }
 
-    // Asks for the sign-in on the phone. Not `again` if that was just done: the notification is
-    // still there, or its answer is on its way.
-    function send(again as Boolean) as Void {
+    // Only the phone shows it, by Bluetooth: Wi-Fi does not help (Store.online()).
+    function phone() as Boolean {
+        return System.getDeviceSettings().phoneConnected;
+    }
+
+    // It was asked for a short while ago: maybe its answer is on its way.
+    function waiting() as Boolean {
+        var kept = Application.Storage.getValue("pkce");
+        return kept instanceof Array && Time.now().value() - (kept[1] as Number) < KEEP;
+    }
+
+    // Asks for the sign-in on the phone. With the same verifier for a while, so an earlier notification is
+    // as good as this one.
+    function send() as Void {
         if (_busy) {
             return;
         }
         var now = Time.now().value();
-        var kept = Application.Storage.getValue("pkce");
-        var verifier = null;
-        if (kept instanceof Array && now - (kept[1] as Number) < KEEP) {
-            if (!again) {
-                return;
-            }
-            verifier = kept[0] as String;
-        }
-        if (verifier == null) {
-            verifier = text(Cryptography.randomBytes(32));
-        }
+        var verifier = waiting() ? (Application.Storage.getValue("pkce") as Array)[0] as String : text(Cryptography.randomBytes(32));
         Application.Storage.setValue("pkce", [verifier, now]);
         var hash = new Cryptography.Hash({ :algorithm => Cryptography.HASH_SHA256 });
         hash.update(StringUtil.convertEncodedString(verifier, {

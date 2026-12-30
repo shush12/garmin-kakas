@@ -48,6 +48,9 @@ monkeyc -f monkey.jungle -d fr265 -o bin/kakas.prg -y <key.der> -w     # and eac
 
 - `SignIn.mc`: `makeOAuthRequest` shows the site's own Google sign-in on the phone, which returns to an image
   on kakas.org with a one-time code (PKCE; the verifier stays on the watch).
+  Garmin Connect shows it as a notification, by Bluetooth only (`phoneConnected`, not `Store.online()`), and the watch is
+  not told if it did: on an iPhone that may not send notifications, nothing shows. So it is asked for at each
+  opening (up to 1.6.1 not for 10 minutes, while the screen said it was), and after 25 seconds the screen says what to do.
 - `Login.mc`: the one place a login is refreshed. Supabase refresh tokens are single use. A lock in Storage
   (`rtLock`) keeps the background and the app from refreshing at the same time, and in one process
   the second waits for the first (`Session.renew()`). A refused token is marked dead (`rtDead`) and never
