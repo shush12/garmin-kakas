@@ -50,7 +50,11 @@ monkeyc -f monkey.jungle -d fr265 -o bin/kakas.prg -y <key.der> -w     # and eac
   on kakas.org with a one-time code (PKCE; the verifier stays on the watch).
   Garmin Connect shows it as a notification, by Bluetooth only (`phoneConnected`, not `Store.online()`), and the watch is
   not told if it did: on an iPhone that may not send notifications, nothing shows. So it is asked for at each
-  opening (up to 1.6.1 not for 10 minutes, while the screen said it was), and after 25 seconds the screen says what to do.
+  opening (up to 1.6.1 not for 10 minutes, while the screen said it was). A tap goes on to the other way: the same
+  address as a QR code (`Qr.mc`: one size, version 9-L, 230 bytes at most, made in steps), and then the user pastes the
+  address of the page it ends in into the app's settings on the phone (property `signin`, read once and emptied:
+  `SignIn.pasted()`). Those settings exist only for an app from the store, not for a `.prg` copied by USB. To test:
+  read the code from a screenshot with a real reader (`zxing-cpp`), on each screen shape.
 - `Login.mc`: the one place a login is refreshed. Supabase refresh tokens are single use. A lock in Storage
   (`rtLock`) keeps the background and the app from refreshing at the same time, and in one process
   the second waits for the first (`Session.renew()`). A refused token is marked dead (`rtDead`) and never

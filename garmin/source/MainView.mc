@@ -126,7 +126,6 @@ module Ui {
 }
 
 class MainView extends WatchUi.View {
-    private const HELP = 25;        // seconds until the sign-in screen says what to do if nothing came
     private const STUCK = 60;       // seconds to wait for an answer before giving up on it
     private const FRESH = 300;      // seconds between fetches while the app stays open (see fresh())
 
@@ -134,7 +133,8 @@ class MainView extends WatchUi.View {
     private var _short = null;   // the same in a word or two, for the top of the home screen
     private var _pair = null;    // while the user has to sign in: "note", how that is going
     private var _ask = 0;        // when to ask the phone for the sign-in (seconds), 0: not to
-    private var _sent = 0;       // when it was asked, 0: not yet
+    private var _page = 0;       // the sign-in screen's: the notification, the QR code, and what to do after it
+    private var _qr = null;
     private var _busy = false;   // a request is out, since _since
     private var _since = 0;
     private var _asked = false;  // the user asked for this fetch: show it, and what comes of it
@@ -414,12 +414,13 @@ class MainView extends WatchUi.View {
         _status = null;
         _short = null;
         _pair = { "note" => note };
-        _sent = 0;          // the phone answered, or is asked again
+        _page = 0;
         WatchUi.requestUpdate();
     }
 
     function signedIn() as Void {
         _pair = null;
+        _qr = null;
         _fails = 0;
         Alerts.scheduleNext();
         if (Attention has :vibrate) {
@@ -434,7 +435,9 @@ class MainView extends WatchUi.View {
         // Asked at each opening: the phone may have missed the last one, or not shown it. A moment later if it
         // was asked not long ago, for an answer that came while the app was closed.
         var now = Time.now().value();
-        _sent = 0;
+        if (SignIn.pasted()) {
+            return;
+        }
         _ask = SignIn.waiting() ? now + 4 : now;
         askPhone(now);
     }
@@ -445,21 +448,30 @@ class MainView extends WatchUi.View {
             var there = SignIn.phone();
             if (there) {
                 _ask = 0;
-                _sent = now;
                 SignIn.send();
             }
             if (there != (_pair.get("off") != true)) {
                 _pair.put("off", !there);
                 WatchUi.requestUpdate();
             }
-        } else if (_sent != 0 && now - _sent > HELP && _pair.get("help") != true) {
-            _pair.put("help", true);
-            WatchUi.requestUpdate();
         }
     }
 
-    // Asks for the sign-in on the phone again.
-    private function sendLink() as Void {
+    // From one of the sign-in's pages to the next, and from the last one asks the phone again.
+    private function turn() as Void {
+        if (SignIn._busy) {
+            return;
+        }
+        if (_page < 2) {
+            _page++;
+            if (_page == 1) {
+                _ask = 0;       // no notification in the middle of it
+                _qr = new Qr(SignIn.address());
+            }
+            WatchUi.requestUpdate();
+            return;
+        }
+        _qr = null;
         signIn("נשלחה שוב.");
         _ask = Time.now().value();
         askPhone(_ask);
@@ -508,7 +520,7 @@ class MainView extends WatchUi.View {
 
     function open(i as Number) as Void {
         if (_pair != null) {
-            sendLink(); // on the sign-in screen, a tap asks for it the link again
+            turn();
             return;
         }
         if (!ready()) {
@@ -626,23 +638,50 @@ class MainView extends WatchUi.View {
         return Store.old(sum) ? "עודכן " + sum.get("upd") : null;
     }
 
+    // Black on white, as cameras read best.
+    private function drawQr(dc as Dc) as Void {
+        var h = dc.getHeight();
+        var c = Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER;
+        dc.setColor(Graphics.COLOR_WHITE, Graphics.COLOR_WHITE);
+        dc.clear();
+        dc.setColor(Graphics.COLOR_BLACK, Graphics.COLOR_TRANSPARENT);
+        var side = (h - 53 * Qr.size()) / 2;
+        var y = side - Graphics.getFontHeight(Ui.fs) / 2 - h / 60;
+        dc.drawText(dc.getWidth() / 2, y, Ui.fs, Rtl.line("סורקים בטלפון"), c);
+        dc.drawText(dc.getWidth() / 2, h - y, Ui.fs, Rtl.line("סרקתי: לחיצה"), c);
+        if ((_qr as Qr).ready()) {
+            (_qr as Qr).draw(dc);
+        } else {
+            dc.drawText(dc.getWidth() / 2, h / 2, Ui.fs, Rtl.line("רגע…"), c);
+        }
+    }
+
     private function drawSignIn(dc as Dc) as Void {
+        if (_page == 1) {
+            drawQr(dc);
+            return;
+        }
         var cx = dc.getWidth() / 2;
         var k = dc.getHeight();          // laid out for 454 px, scaled to the screen
         var wide = Ui.rect ? dc.getWidth() * 15 / 16 : 0;       // no round edge there
         var c = Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER;
-        dc.setColor(Ui.ACCENT, Graphics.COLOR_TRANSPARENT);
-        dc.drawText(cx, k * 80 / 454, Ui.fl, Rtl.fit(dc, "חיבור לקקסיה", Ui.fl, wide != 0 ? wide : k * 300 / 454), c);
-        dc.setColor(Graphics.COLOR_WHITE, Graphics.COLOR_TRANSPARENT);
         var text = ["נשלחה הודעה לטלפון.", "פותחים אותה ומתחברים", "עם חשבון Google", "של הקקסיה."];
         var note = _pair.get("note");
         if (_pair.get("off") == true) {
             text = ["אין חיבור לטלפון.", "פותחים בו את", "Garmin Connect", "ומחכים רגע."];
             note = null;
-        } else if (_pair.get("help") == true && !SignIn._busy) {
-            // An iPhone shows nothing if Garmin Connect may not send notifications, or was closed.
-            text = ["לא הגיעה הודעה?", "פותחים בטלפון את", "Garmin Connect", "ואז לוחצים כאן."];
         }
+        var title = "חיבור לקקסיה";
+        var tap = "לא הגיעה? לחיצה כאן";
+        if (_page == 2) {
+            title = "השלב הבא";
+            text = ["מתחברים, ומעתיקים", "את כתובת הדף שנפתח.", "ב-Connect IQ, Kakas,", "הגדרות: מדביקים."];
+            note = null;
+            tap = "לחיצה: התחלה מחדש";
+        }
+        dc.setColor(Ui.ACCENT, Graphics.COLOR_TRANSPARENT);
+        dc.drawText(cx, k * 80 / 454, Ui.fl, Rtl.fit(dc, title, Ui.fl, wide != 0 ? wide : k * 300 / 454), c);
+        dc.setColor(Graphics.COLOR_WHITE, Graphics.COLOR_TRANSPARENT);
         for (var i = 0; i < text.size(); i++) {
             dc.drawText(cx, k * (155 + i * 40) / 454, Ui.fs, Rtl.fit(dc, text[i], Ui.fs, wide != 0 ? wide : k * 390 / 454), c);
         }
@@ -651,7 +690,7 @@ class MainView extends WatchUi.View {
             dc.drawText(cx, k * 326 / 454, Ui.fs, Rtl.fit(dc, note, Ui.fs, wide != 0 ? wide : k * 370 / 454), c);
         }
         dc.setColor(Ui.ACCENT, Graphics.COLOR_TRANSPARENT);
-        dc.drawText(cx, k * 376 / 454, Ui.fs, Rtl.fit(dc, "לחיצה: שליחה שוב", Ui.fs, wide != 0 ? wide : k * 280 / 454), c);
+        dc.drawText(cx, k * 376 / 454, Ui.fs, Rtl.fit(dc, tap, Ui.fs, wide != 0 ? wide : k * 320 / 454), c);
     }
 }
 

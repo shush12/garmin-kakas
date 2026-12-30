@@ -53,6 +53,14 @@ class KakasApp extends Application.AppBase {
         return [new KakasService()];
     }
 
+    // The settings on the phone: the address of a sign-in (SignIn.mc). Also called for the glance.
+    (:typecheck([disableBackgroundCheck, disableGlanceCheck]))
+    function onSettingsChanged() as Void {
+        if (_view != null) {
+            SignIn.pasted();
+        }
+    }
+
     // The background already saved what it fetched: read it again and redraw what is open.
     (:typecheck([disableBackgroundCheck, disableGlanceCheck]))
     function onBackgroundData(data as PersistableType) as Void {

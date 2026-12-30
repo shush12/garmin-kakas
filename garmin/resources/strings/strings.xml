@@ -1,3 +1,6 @@
 <strings>
     <string id="AppName">Kakas</string>
+    <!-- On the phone, in the app's settings -->
+    <string id="SignInTitle">התחברות עם קוד QR</string>
+    <string id="SignInPrompt">מדביקים כאן את כתובת הדף שנפתח אחרי ההתחברות</string>
 </strings>

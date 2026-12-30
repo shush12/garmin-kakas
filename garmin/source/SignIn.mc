@@ -3,6 +3,10 @@
 // image there, which Garmin Connect catches, and gives the watch the one-time code in its address.
 // The code is worth nothing without the verifier, which never leaves the watch until it trades the
 // two for a session (PKCE). The session is the watch's own, not the browser's.
+//
+// Garmin Connect does not always show it, on iPhones above all. So the same address is on the watch as a QR code
+// too (Qr.mc): the phone's camera opens it in the browser, and the user pastes the address of the page
+// it ends in, which has the code, into the app's settings on the phone (the "signin" property).
 import Toybox.Application;
 import Toybox.Communications;
 import Toybox.Cryptography;
@@ -42,6 +46,22 @@ module SignIn {
         if (_busy) {
             return;
         }
+        Communications.makeOAuthRequest(
+            Site.URL + "/auth/v1/authorize",
+            { "provider" => "google", "redirect_to" => RETURN, "code_challenge" => challenge(), "code_challenge_method" => "s256" },
+            RETURN,
+            Communications.OAUTH_RESULT_TYPE_URL,
+            { "code" => "code", "error" => "error" }
+        );
+    }
+
+    // The same as one address, for the QR code. At most 230 letters.
+    function address() as String {
+        return Site.URL + "/auth/v1/authorize?provider=google&redirect_to=" + RETURN + "&code_challenge=" + challenge() + "&code_challenge_method=s256";
+    }
+
+    // Of the verifier, a new one if the last is old.
+    function challenge() as String {
         var now = Time.now().value();
         var verifier = waiting() ? (Application.Storage.getValue("pkce") as Array)[0] as String : text(Cryptography.randomBytes(32));
         Application.Storage.setValue("pkce", [verifier, now]);
@@ -50,13 +70,28 @@ module SignIn {
             :fromRepresentation => StringUtil.REPRESENTATION_STRING_PLAIN_TEXT,
             :toRepresentation => StringUtil.REPRESENTATION_BYTE_ARRAY
         }) as ByteArray);
-        Communications.makeOAuthRequest(
-            Site.URL + "/auth/v1/authorize",
-            { "provider" => "google", "redirect_to" => RETURN, "code_challenge" => text(hash.digest()), "code_challenge_method" => "s256" },
-            RETURN,
-            Communications.OAUTH_RESULT_TYPE_URL,
-            { "code" => "code", "error" => "error" }
-        );
+        return text(hash.digest());
+    }
+
+    // What the user pasted in the settings, once. False: nothing.
+    function pasted() as Boolean {
+        var s = Application.Properties.getValue("signin");
+        if (!(s instanceof String) || s.length() == 0) {
+            return false;
+        }
+        Application.Properties.setValue("signin", "");
+        if (Store.linked() || _in == null) {
+            return false;
+        }
+        // "...?code=<36 letters>", or the code alone.
+        var at = s.find("code=");
+        var code = at != null ? s.substring(at + 5, s.length()) as String : s;
+        var end = code.find("&");
+        code = end != null ? code.substring(0, end) as String : code;
+        end = code.find("#");
+        code = end != null ? code.substring(0, end) as String : code;
+        (_in as SignInAnswer).take(code.length() >= 36 ? code.substring(0, 36) : null);
+        return true;
     }
 
     // Base64 for a URL, with no padding.
@@ -106,7 +141,10 @@ class SignInAnswer {
 
     function onMessage(m as Communications.OAuthMessage) as Void {
         var d = m.data as Dictionary?;
-        var code = d != null ? d["code"] : null;
+        take(d != null ? d["code"] : null);
+    }
+
+    function take(code) as Void {
         var kept = Application.Storage.getValue("pkce");
         if (Store.linked() || SignIn._busy) {
             return;     // from an older notification
