@@ -33,7 +33,7 @@ class Direct extends DirectBase {
 
     protected var _done as Method;       // method(err as String?) as Void
     protected var _bg = true;
-    protected var _max = 12;             // events kept of a day
+    protected var _max = Store.LITE;     // events kept of a day
     protected var _uid = "";
     protected var _team = null;
     protected var _arrays as Array<String> = [] as Array<String>;

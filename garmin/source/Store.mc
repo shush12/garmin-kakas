@@ -47,31 +47,83 @@ module Store {
         return g instanceof Dictionary ? g : null;
     }
 
-    // A new summary. Neither save loads the full one: the background could not.
+    // A new summary. Neither save loads the full one: the background could not. It has little room for a whole day
+    // here, so nothing is in memory longer than it is needed.
     function save(d as Dictionary, lite as Boolean) as Void {
         drop();
         Application.Storage.setValue("got", Time.now().value());    // for Alerts.untilFetch()
-        var ev = list(d, "ev");
-        var all = [] as Array;
-        for (var i = 0; i < ev.size(); i++) {
-            var e = ev[i] as Array;
-            all.add([e[0], e[1], e[2], "", e.size() > 4 ? e[4] : ""]);
-        }
-        var a = Application.Storage.getValue("evs");
-        if (lite && a instanceof Dictionary && sameDay(a, d)) {
-            all = keepPast(list(a, "ev"), all);
-        }
-        Application.Storage.setValue("evs", { "day" => d.get("day"), "ev" => all } as Dictionary<String, Application.PropertyValueType>);
         var prev = Application.Storage.getValue("gl");
-        Application.Storage.setValue("gl", glanceOf(d, prev instanceof Dictionary ? prev : null, all));
+        if (prev instanceof Dictionary) {
+            prev.remove("ev");              // only its counts are needed
+        }
+        var ev = list(d, "ev");
         if (lite) {
             d.remove("ev");                 // "evs" has them
+        }
+        var all = [] as Array;
+        for (var i = 0; i < ev.size(); i++) {
+            all.add(pack(ev[i]));
+            if (lite) {
+                ev[i] = null;
+            }
+        }
+        if (lite) {
+            var a = Application.Storage.getValue("evs");
+            if (a instanceof Dictionary && sameDay(a, d)) {
+                all = keepPast(list(a, "ev"), all);
+            }
+            a = null;
+        }
+        Application.Storage.setValue("evs", { "day" => d.get("day"), "ev" => all } as Dictionary<String, Application.PropertyValueType>);
+        Application.Storage.setValue("gl", glanceOf(d, prev instanceof Dictionary ? prev : null, all));
+        if (lite) {
             Application.Storage.setValue("lite", d);
         } else {
             Application.Storage.setValue("full", Time.now().value());
             Application.Storage.setValue("sum", d);
             Application.Storage.deleteValue("lite");
         }
+    }
+
+    // An event in "evs" is one text, "08:3009:15aTitle": start, end, kind and title, without the location, which only
+    // "sum" has. As arrays, a day of 30 needed more memory to save than the background has. (Up to 1.6.2 they were.)
+    function pack(e) as String {
+        if (e instanceof String) {
+            return e;
+        }
+        var a = e as Array;
+        var kind = a.size() > 4 && a[4] instanceof String && (a[4] as String).length() == 1 ? a[4] as String : " ";
+        return five(a[0]) + five(a[1]) + kind + a[2];
+    }
+
+    function five(v) as String {
+        return v instanceof String && v.length() == 5 ? v : "     ";
+    }
+
+    function unpack(v) as Array {
+        if (!(v instanceof String)) {
+            return v as Array;
+        }
+        var out = [v.substring(0, 5), v.substring(5, 10), v.substring(11, v.length()), "", v.substring(10, 11)] as Array<String>;
+        for (var i = 0; i < 5; i++) {
+            if (i != 2 && out[i].find(" ") == 0) {
+                out[i] = "";
+            }
+        }
+        return out;
+    }
+
+    // "evs", with its events as arrays, or null.
+    function whole() as Dictionary? {
+        var a = Application.Storage.getValue("evs");
+        if (!(a instanceof Dictionary)) {
+            return null;
+        }
+        var ev = list(a, "ev");
+        for (var i = 0; i < ev.size(); i++) {
+            ev[i] = unpack(ev[i]);
+        }
+        return a;
     }
 
     // The background's counts, which come after its events. One that failed stays as it was.
@@ -113,7 +165,7 @@ module Store {
         var now = nowMinutes();
         var out = [] as Array;
         for (var i = 0; i < all.size() && out.size() < GLANCE_EVENTS; i++) {
-            var e = all[i] as Array;
+            var e = unpack(all[i]);
             if (!isOver(e, now)) {
                 var title = e[2] as String;
                 if (title.length() > 32) {
@@ -131,27 +183,47 @@ module Store {
         return day != null && day.equals(b.get("day"));
     }
 
-    // The lite list is the events still to come: the ones already over stay from `old`, in their
-    // place by start time (both lists are sorted by it).
+    // How many of the events still to come the background reads: it has little memory.
+    const LITE = 12;
+
+    // The lite list is the next events, LITE at most: the ones already over stay from `old`, and if there may be more
+    // than the background read, so do those after its last one. In their place by start time (both are sorted by it, and packed).
     function keepPast(old as Array, fresh as Array) as Array {
         var now = nowMinutes();
+        var last = fresh.size() < LITE ? 9999 : minutes(fresh[fresh.size() - 1]);
         var out = [] as Array;
         var j = 0;
         for (var i = 0; i <= fresh.size(); i++) {
-            var f = i < fresh.size() ? fresh[i] as Array : null;
-            while (j < old.size() && (f == null || minutes((old[j] as Array)[0]) <= minutes(f[0]))) {
-                var o = old[j] as Array;
-                // The site counts one that ends after midnight as over, and leaves it out.
-                if ((isOver(o, now) || end(o) == 1440) && find(fresh, o) < 0) {
+            var f = i < fresh.size() ? minutes(fresh[i]) : 9999;
+            while (j < old.size()) {
+                var o = pack(old[j]);
+                var start = minutes(o);
+                if (start > f) {
+                    break;
+                }
+                if ((start >= last || isOver(unpack(o), now)) && !holds(fresh, o)) {
                     out.add(o);
                 }
                 j++;
             }
-            if (f != null) {
-                out.add(f);
+            if (i < fresh.size()) {
+                out.add(fresh[i]);
             }
         }
         return out;
+    }
+
+    // Is there an event with the same start and title? Packed, all of them.
+    function holds(list as Array, o as String) as Boolean {
+        var start = o.substring(0, 5) as String;
+        var title = o.substring(11, o.length()) as String;
+        for (var i = 0; i < list.size(); i++) {
+            var x = list[i] as String;
+            if (start.equals(x.substring(0, 5)) && title.equals(x.substring(11, x.length()))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     // The index in `list` of an event with the same start and title as `e`, or -1.
@@ -241,11 +313,6 @@ module Store {
         return (h == null || m == null) ? -1 : h * 60 + m;
     }
 
-    function num(d, key as String) as Number {
-        var v = d == null ? null : d.get(key);
-        return v instanceof Number ? v : 0;
-    }
-
     function list(d, key as String) as Array {
         var v = d == null ? null : d.get(key);
         return v instanceof Array ? v : [];
@@ -323,82 +390,6 @@ module Store {
         return found.length() > 0 && !(found.equals("ערבית") && minutes(e[0]) < 960);
     }
 
-    // Today's summary, but more than an hour old (the phone has not been reachable), or half an
-    // hour late if the user set to fetch less often.
-    function old(sum) as Boolean {
-        if (sum == null || !today().equals(sum.get("day"))) {
-            return false;
-        }
-        var upd = minutes(sum.get("upd"));
-        var late = every() + 30;
-        return upd >= 0 && nowMinutes() - upd > (late > 60 ? late : 60);
-    }
-
-    // What the glance says when it has no event to show.
-    function nextLine(sum) as String {
-        if (!linked()) {
-            return "פתחו כדי לחבר את הקקסיה";
-        }
-        if (sum == null) {
-            return "ממתין לנתונים…";
-        }
-        return today().equals(sum.get("day")) ? "אין עוד אירועים" : "עוד לא עודכן היום";
-    }
-
-    // The events to show first, as their places in `ev`: all that are on now, the first to end
-    // first (so what lasts all day comes last); if none is, the next one, with any that start
-    // at the same time. Empty if there are no more today. With "skip breaks" on, a break or a
-    // meal gives way to a real event, on now or later.
-    function current(ev as Array, now as Number) as Array<Number> {
-        var real = pick(ev, now, skipOn());
-        return real.size() > 0 ? real : pick(ev, now, false);
-    }
-
-    function pick(ev as Array, now as Number, skip as Boolean) as Array<Number> {
-        var on = [] as Array<Number>;
-        var next = [] as Array<Number>;
-        var first = 9999;
-        for (var i = 0; i < ev.size(); i++) {
-            var e = ev[i] as Array;
-            var start = minutes(e[0]);
-            if (start < 0 || isOver(e, now) || (skip && filler(e))) {
-                continue;
-            }
-            if (start <= now) {
-                var at = on.size();
-                on.add(i);
-                while (at > 0 && endOf(ev[on[at - 1]] as Array) > endOf(e)) {
-                    on[at] = on[at - 1];
-                    at--;
-                }
-                on[at] = i;
-            } else if (start < first) {
-                first = start;
-                next = [i] as Array<Number>;
-            } else if (start == first) {
-                next.add(i);
-            }
-        }
-        return on.size() > 0 ? on : next;
-    }
-
-    // A length of time in minutes: "דקה", "38 דק׳", "שעה", "1:25 שע׳".
-    function span(n as Number) as String {
-        if (n == 1) {
-            return "דקה";
-        }
-        var nb = (0xA0 as Number).toChar().toString();  // keeps the number with its unit
-        if (n < 60) {
-            return n + nb + "דק׳";
-        }
-        return n == 60 ? "שעה" : (n / 60) + ":" + (n % 60).format("%02d") + nb + "שע׳";
-    }
-
-    function isNow(e as Array, now as Number) as Boolean {
-        var start = minutes(e[0]);
-        return start >= 0 && start <= now && !isOver(e, now);
-    }
-
     // The minute an event ends, or -1 if it does not say. One that ends at midnight or after it
     // ("22:00" to "00:00") lasts to the end of the day.
     function end(e as Array) as Number {
@@ -416,10 +407,5 @@ module Store {
     // An event is over at its end, or an hour after its start if it has no end.
     function isOver(e as Array, now as Number) as Boolean {
         return (minutes(e[0]) >= 0 || minutes(e[1]) >= 0) && endOf(e) <= now;
-    }
-
-    // All that is open, in one number.
-    function total(sum) as Number {
-        return num(sum, "inq") + num(sum, "lt") + num(sum, "dt") + num(sum, "mb") + num(sum, "pl") + num(sum, "fm");
     }
 }

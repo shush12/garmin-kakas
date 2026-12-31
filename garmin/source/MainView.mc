@@ -86,7 +86,7 @@ module Ui {
 
     // A length of time in minutes: "דקה", "38 דק׳", "שעה", "1:25 שע׳".
     function span(n as Number) as String {
-        return Store.span(n);
+        return Show.span(n);
     }
 
     // 0: a clock, 1: a ticked box, 2: a speech bubble; `r` is its half size.
@@ -623,7 +623,7 @@ class MainView extends WatchUi.View {
         } else if (_short != null) {
             return _short;
         }
-        return Store.old(sum) ? "עודכן " + sum.get("upd") : null;
+        return Show.old(sum) ? "עודכן " + sum.get("upd") : null;
     }
 
     private function drawSignIn(dc as Dc) as Void {
@@ -767,7 +767,7 @@ module HebMenu {
             [:skip, Store.skipOn() ? "הפסקות: מדלג" : "הפסקות: מציג", null],
             [:brief, Store.briefOn() ? "תדריך: פועל" : "תדריך: כבוי", null],
             [:prayers, Store.prayersHidden() ? "תפילות: מוסתרות" : "תפילות: מוצגות", null],
-            [:every, "רענון: " + (every == 0 ? "ידני" : (every == 180 ? "3 שעות" : Store.span(every))), null]
+            [:every, "רענון: " + (every == 0 ? "ידני" : (every == 180 ? "3 שעות" : Show.span(every))), null]
         ];
         if (Company.choice()) {
             items.add([:company, Company.on() ? "ממ\"יה: סמ\"פ" : "ממ\"יה: מ\"מ", null]);

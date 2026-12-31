@@ -139,15 +139,21 @@ general. Never fetch `mashov.items`: it is large and nested, and the watch could
   days' views. Yesterday's data is
   shown with its date.
 - `Saved.mc` (the app only): putting the full summary together from what is in Storage.
-- `Store.mc` (glance and background scope): storage, the summary, time helpers, and the
-  texts they share (`nextLine`, `total`, `span`, `isOver`, `old`). `current()`
+- `Show.mc` (glance scope): what the glance and the app show, and the texts they share (`nextLine`, `total`, `span`,
+  `old`). Not in `Store`, as the background loads all of that. `current()`
   picks the events to show first, for the glance, the home screen and the schedule alike: all that are
   on now (events can overlap), the first to end first; else the next, with any that start with it. With
-  "skip breaks" on (`sSkip`), a break or a meal gives way to a real event.
+  "skip breaks" on (`sSkip`), a break or a meal gives way to a real event, but not to the lights out (`lightsOut()`, by
+  the title): up to 1.6.2 it did, and all evening the watch showed that and not dinner.
+- `Store.mc` (glance and background scope): storage, the summary and time helpers.
   Every screen reads the day's events through `events()`, which leaves out prayers if the user hid
   them in the watch's menu (Storage `noPray`, off by default). The site has no field for them, so
   `isPrayer()` goes by the title, and keeps an event when in doubt.
   The background's save is `lite`, without its events (`evs` has them); `count()` adds the counts to it.
+  The background reads only the next 12 events (`LITE`), so `keepPast()` keeps the rest of the day from `evs`: what is
+  over, and, if there may be more than 12, what comes after the last one. Up to 1.6.2 it kept only what ended at midnight or
+  later, so with the phone away for some hours the watch jumped to the lights out. In `evs` an event is one text
+  (`pack()`), as arrays a day of 30 did not fit in the background's memory: read it with `whole()`.
   `Saved.summary()` and `events()` are kept in memory until `drop()`: reading Storage on every draw made
   scrolling slow. Whatever saves a summary must call `drop()`.
 - `Glance.mc`: the name of the event on now (bold) and how long is left, with a bar; or the next one;

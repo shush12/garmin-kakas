@@ -36,7 +36,7 @@ class Home {
     private var _sum;
     private var _now = 0;
     private var _ev as Array = [];
-    private var _top as Array<Number> = [] as Array<Number>;    // Store.current()
+    private var _top as Array<Number> = [] as Array<Number>;    // Show.current()
     private var _on = false;     // the first of them is on now (else it is the next one)
 
     // The style in use: the user's, else the ring on round screens with all the colours.
@@ -84,8 +84,8 @@ class Home {
         _sum = sum;
         _now = Store.nowMinutes();
         _ev = Store.today().equals(sum.get("day")) ? Store.events(sum) : [];
-        _top = Store.current(_ev, _now);
-        _on = _top.size() > 0 && Store.isNow(_ev[_top[0]] as Array, _now);
+        _top = Show.current(_ev, _now);
+        _on = _top.size() > 0 && Show.isNow(_ev[_top[0]] as Array, _now);
         var s = style();
         _circle = !Ui.rect || s == RING || s == DIAL;
         if (s == RING) {
@@ -177,7 +177,7 @@ class Home {
     // No more events today, or no news of today yet: the glance's words for it.
     private function nothing(yy as Number, r as Number) as Void {
         var dc = _dc as Dc;
-        var lines = Rtl.wrap(dc, Store.nextLine(_sum), Ui.fs, room(yy, Ui.fs, r) - p(30));
+        var lines = Rtl.wrap(dc, Show.nextLine(_sum), Ui.fs, room(yy, Ui.fs, r) - p(30));
         var lh = dc.getFontHeight(Ui.fs) * 38 / 45;
         for (var i = 0; i < lines.size(); i++) {
             text(_cx, yy + (2 * i + 1 - lines.size()) * lh / 2, Ui.fs, lines[i], Graphics.COLOR_LT_GRAY, C);
@@ -237,7 +237,7 @@ class Home {
     }
 
     private function openCount() as Number {
-        return Store.total(_sum);
+        return Show.total(_sum);
     }
 
     // The bottom of most styles: how much is open and how many messages, each under half of
@@ -510,7 +510,7 @@ class Home {
                 continue;
             }
             var e = _ev[i] as Array;
-            slice(e, r, pen, Store.isOver(e, _now) ? Palette.DIAL_OVER : (Store.isNow(e, _now) ? Ui.NOW : Ui.ACCENT));
+            slice(e, r, pen, Store.isOver(e, _now) ? Palette.DIAL_OVER : (Show.isNow(e, _now) ? Ui.NOW : Ui.ACCENT));
         }
         if (_on && two) {
             // The two on now side by side, in two colours.

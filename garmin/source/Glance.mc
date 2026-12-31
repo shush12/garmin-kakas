@@ -59,13 +59,13 @@ class KakasGlance extends WatchUi.GlanceView {
         var sum = Store.glance();
         var today = sum != null && Store.linked() && Store.today().equals(sum.get("day"));
         var ev = today ? Store.events(sum) : [];
-        var top = Store.current(ev, now);
+        var top = Show.current(ev, now);
         if (top.size() == 0) {
             words(dc, sum);
         } else {
             var a = ev[top[0]] as Array;
             var b = top.size() > 1 ? ev[top[1]] as Array : null;
-            if (Store.old(sum)) {
+            if (Show.old(sum)) {
                 one(dc, a, now, updated(sum), WARN);
             } else if (b == null || !two(dc, a, b, now)) {
                 one(dc, a, now, b == null ? null : "+ " + b[2], Graphics.COLOR_LT_GRAY);
@@ -88,9 +88,9 @@ class KakasGlance extends WatchUi.GlanceView {
         var h = dc.getHeight();
         var second = "";
         if (sum != null && Store.linked() && Store.today().equals(sum.get("day"))) {
-            second = Store.old(sum) ? updated(sum) : counts(sum);
+            second = Show.old(sum) ? updated(sum) : counts(sum);
         }
-        var first = Store.nextLine(sum);
+        var first = Show.nextLine(sum);
         var row = dc.getFontHeight(_font) * 35 / 41;
         var n = second.length() > 0 ? 1 : 0;
         var r = right(dc.getWidth(), h / 2 - n * row / 2);
@@ -107,9 +107,9 @@ class KakasGlance extends WatchUi.GlanceView {
         }
         if (second.length() > 0) {
             if (Rtl.split(dc, second, _font, r, 2).size() > 1) {
-                second = "פתוחים: " + Store.total(sum);
+                second = "פתוחים: " + Show.total(sum);
             }
-            text(dc, r, y, _font, Rtl.fit(dc, second, _font, r), Store.old(sum) ? WARN : Graphics.COLOR_LT_GRAY, R);
+            text(dc, r, y, _font, Rtl.fit(dc, second, _font, r), Show.old(sum) ? WARN : Graphics.COLOR_LT_GRAY, R);
         }
     }
 
@@ -117,23 +117,23 @@ class KakasGlance extends WatchUi.GlanceView {
     // older watches have no room for it.
     private function counts(sum) as String {
         var parts = [] as Array<String>;
-        if (Store.num(sum, "inq") > 0) {
-            parts.add("פניות " + Store.num(sum, "inq"));
+        if (Show.num(sum, "inq") > 0) {
+            parts.add("פניות " + Show.num(sum, "inq"));
         }
-        if (Store.num(sum, "lt") > 0) {
-            parts.add("משימות " + Store.num(sum, "lt"));
+        if (Show.num(sum, "lt") > 0) {
+            parts.add("משימות " + Show.num(sum, "lt"));
         }
-        if (Store.num(sum, "dt") > 0) {
-            parts.add("הגשות " + Store.num(sum, "dt"));
+        if (Show.num(sum, "dt") > 0) {
+            parts.add("הגשות " + Show.num(sum, "dt"));
         }
-        if (Store.num(sum, "mb") > 0) {
-            parts.add("משובים " + Store.num(sum, "mb"));
+        if (Show.num(sum, "mb") > 0) {
+            parts.add("משובים " + Show.num(sum, "mb"));
         }
-        if (Store.num(sum, "pl") > 0) {
-            parts.add("סקרים " + Store.num(sum, "pl"));
+        if (Show.num(sum, "pl") > 0) {
+            parts.add("סקרים " + Show.num(sum, "pl"));
         }
-        if (Store.num(sum, "fm") > 0) {
-            parts.add("טפסים " + Store.num(sum, "fm"));
+        if (Show.num(sum, "fm") > 0) {
+            parts.add("טפסים " + Show.num(sum, "fm"));
         }
         if (parts.size() == 0) {
             return "אין משהו פתוח";
@@ -152,7 +152,7 @@ class KakasGlance extends WatchUi.GlanceView {
         if (start <= now && end < 0) {
             return Rtl.fit(dc, "עכשיו", _font, width);
         }
-        var span = Store.span((start > now ? start : end) - now);
+        var span = Show.span((start > now ? start : end) - now);
         var s = (start > now ? "בעוד " : "עוד ") + span;
         var more = s + (start > now ? " · " + e[0] : " לסיום");
         if (dc.getTextWidthInPixels(Rtl.unglue(more), _font) <= width) {
@@ -166,7 +166,7 @@ class KakasGlance extends WatchUi.GlanceView {
     private function one(dc as Dc, e as Array, now as Number, note as String?, color as Number) as Void {
         var w = dc.getWidth();
         var h = dc.getHeight();
-        var on = Store.isNow(e, now);
+        var on = Show.isNow(e, now);
         var start = Store.minutes(e[0]);
         var end = Store.end(e);
         var row = dc.getFontHeight(_font) * 34 / 41;
@@ -220,9 +220,9 @@ class KakasGlance extends WatchUi.GlanceView {
         for (var i = 0; i < 4; i++) {   // first both are measured, then drawn
             var e = i % 2 == 0 ? a : b;
             var y = h / 2 + (2 * (i % 2) - 1) * row / 2;
-            var on = Store.isNow(e, now);
+            var on = Show.isNow(e, now);
             var end = Store.end(e);
-            var s = on ? (end < 0 ? "" : Store.span(end - now)) : Store.span(Store.minutes(e[0]) - now);
+            var s = on ? (end < 0 ? "" : Show.span(end - now)) : Show.span(Store.minutes(e[0]) - now);
             s = Rtl.fit(dc, s, _font, r);
             var tw = s.length() > 0 ? dc.getTextWidthInPixels(s, _font) + h / 12 : 0;
             if (i < 2) {

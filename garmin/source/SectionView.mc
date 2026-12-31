@@ -231,7 +231,7 @@ class SectionView extends ScrollView {
     private function event(dc as Dc, e as Array) as Void {
         var now = Store.nowMinutes();
         var live = _day != null ? _today : Ui.live();
-        var on = live && Store.isNow(e, now);
+        var on = live && Show.isNow(e, now);
         var right = Graphics.TEXT_JUSTIFY_RIGHT;
         var first = _rows.size();
         space(10);
@@ -277,7 +277,7 @@ class SectionView extends ScrollView {
         var any = false;
         for (var i = 0; i < kinds.size(); i++) {
             var kd = kinds[i] as Array;
-            var n = Store.num(sum, kd[1] as String);
+            var n = Show.num(sum, kd[1] as String);
             if (n == 0) {
                 continue;
             }

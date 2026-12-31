@@ -24,8 +24,8 @@ module Saved {
         if (!(l instanceof Dictionary)) {
             return s instanceof Dictionary ? s : null;
         }
-        var a = Application.Storage.getValue("evs");
-        if (a instanceof Dictionary && Store.sameDay(a, l)) {
+        var a = Store.whole();
+        if (a != null && Store.sameDay(a, l)) {
             l.put("ev", Store.list(a, "ev"));
         }
         if (!(s instanceof Dictionary)) {

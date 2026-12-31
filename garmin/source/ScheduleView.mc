@@ -11,7 +11,7 @@ import Toybox.WatchUi;
 module Schedule {
     // Where the schedule opens: the event the home screen shows first, or the day's last one.
     function focus(ev as Array) as Number {
-        var top = Store.current(ev, Store.nowMinutes());
+        var top = Show.current(ev, Store.nowMinutes());
         return top.size() > 0 ? top[0] : (ev.size() > 0 ? ev.size() - 1 : 0);
     }
 
@@ -177,7 +177,7 @@ class EventItem extends WatchUi.CustomMenuItem {
         _version = Ui.version;
         _width = w;
         _over = live && Store.isOver(e, now);
-        _on = live && Store.isNow(e, now);
+        _on = live && Show.isNow(e, now);
         // The item reaches the screen's right edge, but not its left one; the text stays where
         // the round edge does not hide it in the items over and under the middle.
         var sw = Ui.width;

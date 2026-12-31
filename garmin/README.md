@@ -90,7 +90,7 @@ monkeyc -f monkey.jungle -d fr265 -o bin/kakas.prg -y <key.der> -w
 | `source/Roll.mc`, `DirectRoll.mc`, `RollSend.mc` | ממ"יה של הצוות: המסך, מה שנכתב לאתר, והשליחה ברקע |
 | `source/Company.mc` | ממ"יה של הפלוגה, לצפייה |
 | `source/Alerts.mc` | התראות לפני אירועים ותדריך בוקר, ותזמון הרענון הבא |
-| `source/Store.mc`, `Saved.mc` | אחסון |
+| `source/Store.mc`, `Saved.mc`, `Show.mc` | אחסון, ומה מציגים קודם |
 | `source/Glance.mc`, `GlanceSmall.mc` | ה-Glance |
 | `source/MainView.mc` | המסך הראשי, מתי מרעננים, והתפריט |
 | `source/HomeView.mc` | מסך הבית, בחמישה עיצובים |

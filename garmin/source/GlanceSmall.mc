@@ -19,8 +19,8 @@ class KakasGlance extends WatchUi.GlanceView {
         var sum = Store.glance();
         var today = sum != null && Store.linked() && Store.today().equals(sum.get("day"));
         var ev = today ? Store.events(sum) : [];
-        var top = Store.current(ev, now);
-        var name = Store.nextLine(sum);
+        var top = Show.current(ev, now);
+        var name = Show.nextLine(sum);
         var left = "";
         var color = 0x5BD67A;
         var more = "";
@@ -29,18 +29,18 @@ class KakasGlance extends WatchUi.GlanceView {
             var start = Store.minutes(e[0]);
             name = e[2] as String;
             if (start > now) {
-                left = "בעוד " + Store.span(start - now);
+                left = "בעוד " + Show.span(start - now);
                 color = 0x4FA3FF;
             } else {
-                left = Store.end(e) < 0 ? "עכשיו" : "עוד " + Store.span(Store.end(e) - now);
+                left = Store.end(e) < 0 ? "עכשיו" : "עוד " + Show.span(Store.end(e) - now);
             }
             if (top.size() > 1) {
                 more = "+ " + (ev[top[1]] as Array)[2];
             }
         } else if (today) {
-            more = "פתוחים: " + Store.total(sum);
+            more = "פתוחים: " + Show.total(sum);
         }
-        var warn = Store.old(sum);
+        var warn = Show.old(sum);
         if (warn) {
             more = "עודכן " + (sum as Dictionary).get("upd");
         }
